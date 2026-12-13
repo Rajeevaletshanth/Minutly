@@ -1,0 +1,6 @@
+{
+  "name": "Minutly",
+  "description": "Minutly — AI Meeting & Media Intelligence Platform with live audio capture, OpenRouter speech-to-text and synthesis, speaker mapping, and editable MoM, timeline, and summaries.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

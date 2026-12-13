@@ -1,0 +1,1460 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { io, Socket } from 'socket.io-client';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  AlertCircle,
+  Check,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
+  Plus,
+  Save,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { CapturePanel } from './components/CapturePanel';
+import { TranscriptPane } from './components/TranscriptPane';
+import { ArtifactStudio } from './components/ArtifactStudio';
+import { SetupGuideView } from './components/SetupGuideView';
+import { HomeView } from './components/HomeView';
+import { SessionsView } from './components/SessionsView';
+import type {
+  ArtifactType,
+  GeneratedArtifactDTO,
+  InputSourceType,
+  SelectedOutputs,
+  SessionDetailDTO,
+  SessionDTO,
+  SystemCapabilities,
+  TranscriptSegmentDTO,
+} from './types/session';
+
+type TopView = 'home' | 'workspace' | 'sessions' | 'setup';
+
+interface AppToast {
+  id: number;
+  title: string;
+  description?: string;
+  variant?: 'success' | 'info';
+}
+
+const SETUP_CHEAT_CODE = 'setup2026';
+
+export default function App() {
+  const [topView, setTopView] = useState<TopView>('home');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [setupUnlocked, setSetupUnlocked] = useState(false);
+  const [toast, setToast] = useState<AppToast | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [sessions, setSessions] = useState<SessionDTO[]>([]);
+  const [activeDetail, setActiveDetail] = useState<SessionDetailDTO | null>(null);
+  const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [loadingSession, setLoadingSession] = useState(true);
+
+  const toastTimerRef = useRef<number | null>(null);
+  const cheatBufferRef = useRef<string>('');
+
+  const showToast = useCallback((payload: Omit<AppToast, 'id'>) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    const id = Date.now();
+    setToast({ id, ...payload });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((current) => (current?.id === id ? null : current));
+    }, 4500);
+  }, []);
+
+  // Live capture state
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [captureMode, setCaptureMode] = useState<'tab' | 'mic' | null>(null);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [captureElapsedSec, setCaptureElapsedSec] = useState(0);
+  const [displayCaptureBlocked, setDisplayCaptureBlocked] = useState<boolean>(() => {
+    try {
+      const fp = (document as any).featurePolicy || (document as any).permissionsPolicy;
+      if (fp && typeof fp.allowsFeature === 'function') {
+        return fp.allowsFeature('display-capture') === false;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  });
+
+  // Processing flags
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStage, setUploadStage] = useState<'uploading' | 'transcribing' | null>(null);
+  const [uploadingFileName, setUploadingFileName] = useState<string | null>(null);
+  const [isParsingManual, setIsParsingManual] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+
+  // Timeline -> Transcript sync
+  const [highlightedTimeSec, setHighlightedTimeSec] = useState<number | null>(null);
+
+  // Title & session details inline edit
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [notesDraft, setNotesDraft] = useState('');
+  const [isSavingDetails, setIsSavingDetails] = useState(false);
+
+  const socketRef = useRef<Socket | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const animFrameRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const captureActiveRef = useRef<boolean>(false);
+  const sliceTimeoutRef = useRef<number | null>(null);
+  const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
+  const uploadCancelledRef = useRef<boolean>(false);
+
+  const loadCapabilities = useCallback(async () => {
+    try {
+      const res = await fetch('/api/capabilities');
+      if (res.ok) setCapabilities(await res.json());
+    } catch {
+      // ignore transient network check error
+    }
+  }, []);
+
+  const loadSessionDetail = useCallback(async (sessionId: string) => {
+    setLoadingSession(true);
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`);
+      if (!res.ok) throw new Error('Failed to load session');
+      const data: SessionDetailDTO = await res.json();
+      setActiveDetail(data);
+      setTitleDraft(data.session.title);
+      setNotesDraft(data.session.notes || '');
+      socketRef.current?.emit('session:join', { sessionId });
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setLoadingSession(false);
+    }
+  }, []);
+
+  const refreshSessionList = useCallback(
+    async (selectId?: string) => {
+      try {
+        const res = await fetch('/api/sessions');
+        const data = await res.json();
+        const list: SessionDTO[] = data.sessions || [];
+        setSessions(list);
+        if (selectId) {
+          await loadSessionDetail(selectId);
+        } else if (list.length > 0 && !activeDetail) {
+          await loadSessionDetail(list[0].id);
+        } else if (list.length === 0) {
+          setLoadingSession(false);
+        }
+      } catch (err) {
+        setErrorBanner((err as Error).message);
+        setLoadingSession(false);
+      }
+    },
+    [activeDetail, loadSessionDetail]
+  );
+
+  // Initial load & Socket.io connection
+  useEffect(() => {
+    loadCapabilities();
+    refreshSessionList();
+
+    const socket = io({ transports: ['websocket', 'polling'] });
+    socketRef.current = socket;
+
+    socket.on('transcript:segment', (segment: TranscriptSegmentDTO) => {
+      setActiveDetail((prev) => {
+        if (!prev || prev.session.id !== segment.sessionId) return prev;
+        const exists = prev.segments.some((s) => s.id === segment.id);
+        if (exists) return prev;
+        return {
+          ...prev,
+          segments: [...prev.segments, segment],
+        };
+      });
+    });
+
+    socket.on('transcript:segment_updated', (segment: TranscriptSegmentDTO) => {
+      setActiveDetail((prev) => {
+        if (!prev || prev.session.id !== segment.sessionId) return prev;
+        return {
+          ...prev,
+          segments: prev.segments.map((s) => (s.id === segment.id ? segment : s)),
+        };
+      });
+    });
+
+    socket.on(
+      'transcript:segment_deleted',
+      ({ sessionId, segmentId }: { sessionId: string; segmentId: string }) => {
+        setActiveDetail((prev) => {
+          if (!prev || prev.session.id !== sessionId) return prev;
+          return {
+            ...prev,
+            segments: prev.segments.filter((s) => s.id !== segmentId),
+          };
+        });
+      }
+    );
+
+    socket.on('transcript:cleared', ({ sessionId }: { sessionId: string }) => {
+      setActiveDetail((prev) => {
+        if (!prev || prev.session.id !== sessionId) return prev;
+        return { ...prev, segments: [] };
+      });
+    });
+
+    socket.on('session:updated', (updated: SessionDTO) => {
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      setActiveDetail((prev) =>
+        prev && prev.session.id === updated.id ? { ...prev, session: updated } : prev
+      );
+    });
+
+    socket.on('capture:engine', ({ engine }: { engine: string }) => {
+      setActiveDetail((prev) =>
+        prev ? { ...prev, session: { ...prev.session, transcriptionEngine: engine } } : prev
+      );
+    });
+
+    socket.on('capture:error', ({ error }: { error: string }) => {
+      setErrorBanner(error);
+    });
+
+    return () => {
+      socket.disconnect();
+    };
+  }, []);
+
+  // Silent keyboard cheat code listener ("setup2026") to unlock Setup section with zero visible inputs
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key.length !== 1) return;
+
+      const nextBuffer = (cheatBufferRef.current + e.key.toLowerCase()).slice(
+        -SETUP_CHEAT_CODE.length
+      );
+      cheatBufferRef.current = nextBuffer;
+
+      if (nextBuffer === SETUP_CHEAT_CODE) {
+        cheatBufferRef.current = '';
+        setSetupUnlocked(true);
+        setTopView('setup');
+        showToast({
+          title: 'Setup & Architecture unlocked',
+          description: 'System architecture and deployment guide are now enabled.',
+          variant: 'info',
+        });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showToast]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCreateSession = async (sourceType: InputSourceType = 'live') => {
+    setErrorBanner(null);
+    try {
+      const sourceLabel =
+        sourceType === 'upload'
+          ? 'Media Session'
+          : sourceType === 'manual'
+            ? 'Transcript Session'
+            : 'Live Session';
+      const res = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: `${sourceLabel} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+          sourceType,
+          provider: 'openrouter',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not create session');
+      setTopView('workspace');
+      await refreshSessionList(data.session.id);
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const handleOpenWorkspace = async () => {
+    setTopView('workspace');
+    if (!activeDetail && sessions.length > 0) {
+      await loadSessionDetail(sessions[0].id);
+    }
+  };
+
+  const handleOpenSessionFromList = async (sessionId: string) => {
+    setTopView('workspace');
+    await loadSessionDetail(sessionId);
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`, { method: 'DELETE' });
+      if (!res.ok) return;
+      const remaining = sessions.filter((s) => s.id !== sessionId);
+      setSessions(remaining);
+      if (activeDetail?.session.id === sessionId) {
+        setActiveDetail(null);
+        if (remaining.length > 0) {
+          await loadSessionDetail(remaining[0].id);
+        }
+      }
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
+  const stopLiveCapture = useCallback(() => {
+    captureActiveRef.current = false;
+    if (sliceTimeoutRef.current) {
+      window.clearTimeout(sliceTimeoutRef.current);
+      sliceTimeoutRef.current = null;
+    }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    mediaRecorderRef.current = null;
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+
+    if (activeDetail) {
+      socketRef.current?.emit('capture:stop', { sessionId: activeDetail.session.id });
+    }
+    setIsCapturing(false);
+    setCaptureMode(null);
+    setAudioLevel(0);
+  }, [activeDetail]);
+
+  const startLiveCapture = async (mode: 'tab' | 'mic') => {
+    if (!activeDetail) return;
+    setErrorBanner(null);
+
+    try {
+      let rawStream: MediaStream;
+      if (mode === 'tab') {
+        if (!navigator.mediaDevices?.getDisplayMedia) {
+          setDisplayCaptureBlocked(true);
+          throw new Error(
+            'System/tab audio sharing is unavailable in this browser context. Use Capture Microphone or open the app in a standalone tab.'
+          );
+        }
+        rawStream = await navigator.mediaDevices.getDisplayMedia({
+          audio: true,
+          video: true,
+        });
+        rawStream.getVideoTracks().forEach((t) => t.stop());
+        if (rawStream.getAudioTracks().length === 0) {
+          rawStream.getTracks().forEach((t) => t.stop());
+          throw new Error(
+            'No audio track detected in the shared tab/window. Enable "Share audio" in the browser picker, or use Microphone capture.'
+          );
+        }
+      } else {
+        rawStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+
+      const audioStream = new MediaStream(rawStream.getAudioTracks());
+      streamRef.current = audioStream;
+
+      const audioCtx = new AudioContext();
+      audioCtxRef.current = audioCtx;
+      const source = audioCtx.createMediaStreamSource(audioStream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const dataArr = new Uint8Array(analyser.frequencyBinCount);
+
+      const updateLevel = () => {
+        analyser.getByteFrequencyData(dataArr);
+        const avg = dataArr.reduce((sum, v) => sum + v, 0) / dataArr.length;
+        setAudioLevel(Math.min(1, avg / 110));
+        animFrameRef.current = requestAnimationFrame(updateLevel);
+      };
+      updateLevel();
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+
+      socketRef.current?.emit('session:join', { sessionId: activeDetail.session.id });
+      socketRef.current?.emit('capture:start', { sessionId: activeDetail.session.id });
+
+      captureActiveRef.current = true;
+      const sessionIdForCapture = activeDetail.session.id;
+
+      const startSliceRecorder = () => {
+        if (!captureActiveRef.current || !streamRef.current) return;
+        const recorder = new MediaRecorder(streamRef.current, { mimeType });
+        mediaRecorderRef.current = recorder;
+        const chunks: Blob[] = [];
+
+        recorder.ondataavailable = (evt) => {
+          if (evt.data && evt.data.size > 0) chunks.push(evt.data);
+        };
+
+        recorder.onstop = async () => {
+          if (chunks.length > 0 && socketRef.current) {
+            const blob = new Blob(chunks, { type: mimeType });
+            const buffer = await blob.arrayBuffer();
+            socketRef.current.emit('audio:chunk', {
+              sessionId: sessionIdForCapture,
+              chunk: buffer,
+              mimeType,
+            });
+          }
+          if (captureActiveRef.current) {
+            startSliceRecorder();
+          }
+        };
+
+        recorder.start();
+        sliceTimeoutRef.current = window.setTimeout(() => {
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+        }, 5000);
+      };
+
+      audioStream.getAudioTracks()[0].onended = () => {
+        stopLiveCapture();
+      };
+
+      startSliceRecorder();
+      setCaptureElapsedSec(0);
+      timerRef.current = window.setInterval(() => {
+        setCaptureElapsedSec((s) => s + 1);
+      }, 1000);
+      setCaptureMode(mode);
+      setIsCapturing(true);
+    } catch (err) {
+      const msg = (err as Error).message || 'Could not start audio capture.';
+      if (msg.includes('display-capture') || msg.includes('permissions policy')) {
+        setDisplayCaptureBlocked(true);
+        setErrorBanner(
+          'Tab/system audio capture is disallowed inside this embedded preview iframe. Use Capture Microphone, or open Minutly in a standalone browser tab.'
+        );
+      } else {
+        setErrorBanner(msg);
+      }
+      stopLiveCapture();
+    }
+  };
+
+  const handleCancelUpload = useCallback(() => {
+    uploadCancelledRef.current = true;
+    if (uploadXhrRef.current) {
+      uploadXhrRef.current.abort();
+      uploadXhrRef.current = null;
+    }
+    setIsUploading(false);
+    setUploadProgress(0);
+    setUploadStage(null);
+    setUploadingFileName(null);
+    showToast({
+      title: 'Upload cancelled',
+      description: 'Media upload was stopped before completion.',
+      variant: 'info',
+    });
+  }, [showToast]);
+
+  const handleUploadMedia = async (file: File) => {
+    if (!activeDetail) return;
+    setErrorBanner(null);
+    uploadCancelledRef.current = false;
+    setIsUploading(true);
+    setUploadProgress(0);
+    setUploadStage('uploading');
+    setUploadingFileName(file.name);
+
+    try {
+      const formData = new FormData();
+      formData.append('media', file);
+
+      const data = await new Promise<{
+        session: SessionDTO;
+        segments: TranscriptSegmentDTO[];
+      } | null>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        uploadXhrRef.current = xhr;
+        xhr.open('POST', `/api/sessions/${activeDetail.session.id}/upload`);
+
+        xhr.upload.onprogress = (evt) => {
+          if (uploadCancelledRef.current) return;
+          if (evt.lengthComputable && evt.total > 0) {
+            const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+            setUploadProgress(pct);
+            if (pct >= 100) {
+              setUploadStage('transcribing');
+            }
+          }
+        };
+
+        xhr.upload.onload = () => {
+          if (uploadCancelledRef.current) return;
+          setUploadProgress(100);
+          setUploadStage('transcribing');
+        };
+
+        xhr.onload = () => {
+          uploadXhrRef.current = null;
+          if (uploadCancelledRef.current) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(parsed);
+            } else {
+              reject(new Error(parsed.error || 'Media transcription failed'));
+            }
+          } catch {
+            reject(new Error('Invalid server response during media upload'));
+          }
+        };
+
+        xhr.onabort = () => {
+          uploadXhrRef.current = null;
+          resolve(null);
+        };
+
+        xhr.onerror = () => {
+          uploadXhrRef.current = null;
+          if (uploadCancelledRef.current) {
+            resolve(null);
+          } else {
+            reject(new Error('Network error while uploading media file'));
+          }
+        };
+
+        xhr.send(formData);
+      });
+
+      if (!data || uploadCancelledRef.current) {
+        return;
+      }
+
+      setActiveDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              session: data.session,
+              segments: data.segments,
+            }
+          : prev
+      );
+      setSessions((prev) =>
+        prev.map((s) => (s.id === data.session.id ? data.session : s))
+      );
+    } catch (err) {
+      if (!uploadCancelledRef.current) {
+        setErrorBanner((err as Error).message);
+      }
+    } finally {
+      uploadXhrRef.current = null;
+      setIsUploading(false);
+      setUploadProgress(0);
+      setUploadStage(null);
+      setUploadingFileName(null);
+    }
+  };
+
+  const handleSubmitManualTranscript = async (text: string, formatHint?: string) => {
+    if (!activeDetail) return;
+    setErrorBanner(null);
+    setIsParsingManual(true);
+    try {
+      const res = await fetch(
+        `/api/sessions/${activeDetail.session.id}/manual-transcript`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, formatHint }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to parse transcript');
+      setActiveDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              session: data.session,
+              segments: data.segments,
+            }
+          : prev
+      );
+      setSessions((prev) =>
+        prev.map((s) => (s.id === data.session.id ? data.session : s))
+      );
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setIsParsingManual(false);
+    }
+  };
+
+  const handleUpdateSessionPatch = async (patch: Partial<SessionDTO>) => {
+    if (!activeDetail) return;
+    const res = await fetch(`/api/sessions/${activeDetail.session.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const { session } = await res.json();
+      setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
+      setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
+    }
+  };
+
+  const handleRenameSessionById = async (sessionId: string, title: string) => {
+    const clean = title.trim();
+    if (!clean) return;
+    const res = await fetch(`/api/sessions/${sessionId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: clean }),
+    });
+    if (res.ok) {
+      const { session } = await res.json();
+      setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
+      setActiveDetail((prev) =>
+        prev && prev.session.id === session.id ? { ...prev, session } : prev
+      );
+      if (activeDetail?.session.id === sessionId) {
+        setTitleDraft(session.title);
+      }
+      showToast({
+        title: 'Session renamed',
+        description: `Updated session title to "${session.title}".`,
+        variant: 'success',
+      });
+    }
+  };
+
+  const handleSaveSessionDetails = async () => {
+    if (!activeDetail) return;
+    setIsSavingDetails(true);
+    try {
+      const nextTitle = titleDraft.trim() || activeDetail.session.title;
+      const res = await fetch(`/api/sessions/${activeDetail.session.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: nextTitle,
+          notes: notesDraft.trim(),
+          participants: activeDetail.session.participants,
+          speakerMap: activeDetail.session.speakerMap,
+          selectedOutputs: activeDetail.session.selectedOutputs,
+          customPreset: activeDetail.session.customPreset,
+          customPrompt: activeDetail.session.customPrompt,
+        }),
+      });
+      if (!res.ok) throw new Error('Could not save session details');
+      const { session } = await res.json();
+      setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
+      setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
+      setTitleDraft(session.title);
+      setNotesDraft(session.notes || '');
+      showToast({
+        title: 'Session details saved',
+        description: `"${session.title}" and all session metadata are saved to the database.`,
+        variant: 'success',
+      });
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setIsSavingDetails(false);
+    }
+  };
+
+  const handleRenameSpeaker = async (speakerId: string, displayName: string) => {
+    if (!activeDetail) return;
+    const res = await fetch(`/api/sessions/${activeDetail.session.id}/speakers`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speakerId, displayName }),
+    });
+    if (res.ok) {
+      const { session } = await res.json();
+      setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
+    }
+  };
+
+  const handleClearSpeakerMap = async () => {
+    if (!activeDetail) return;
+    const res = await fetch(`/api/sessions/${activeDetail.session.id}/speakers`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clearAll: true }),
+    });
+    if (res.ok) {
+      const { session } = await res.json();
+      setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
+      showToast({
+        title: 'Speaker map cleared',
+        description: 'All speaker name mappings for this session have been reset.',
+        variant: 'info',
+      });
+    }
+  };
+
+  const handleUpdateSegment = async (
+    segmentId: string,
+    patch: Partial<TranscriptSegmentDTO>
+  ) => {
+    if (!activeDetail) return;
+    const res = await fetch(
+      `/api/sessions/${activeDetail.session.id}/segments/${segmentId}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      }
+    );
+    if (res.ok) {
+      const { segment } = await res.json();
+      setActiveDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              segments: prev.segments.map((s) => (s.id === segment.id ? segment : s)),
+            }
+          : prev
+      );
+    }
+  };
+
+  const handleDeleteSegment = async (segmentId: string) => {
+    if (!activeDetail) return;
+    const res = await fetch(
+      `/api/sessions/${activeDetail.session.id}/segments/${segmentId}`,
+      { method: 'DELETE' }
+    );
+    if (res.ok) {
+      setActiveDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              segments: prev.segments.filter((s) => s.id !== segmentId),
+            }
+          : prev
+      );
+    }
+  };
+
+  const handleClearSegments = async () => {
+    if (!activeDetail) return;
+    const res = await fetch(`/api/sessions/${activeDetail.session.id}/segments`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      setActiveDetail((prev) => (prev ? { ...prev, segments: [] } : prev));
+      showToast({
+        title: 'Transcript cleared',
+        description: 'All transcript lines were removed from this session.',
+        variant: 'info',
+      });
+    }
+  };
+
+  const handleAddSegment = async (
+    speakerId: string,
+    text: string,
+    startSec?: number
+  ) => {
+    if (!activeDetail) return;
+    const defaultStart =
+      activeDetail.segments.length > 0
+        ? activeDetail.segments[activeDetail.segments.length - 1].end + 1
+        : 0;
+    const start = typeof startSec === 'number' ? Math.max(0, startSec) : defaultStart;
+    const res = await fetch(`/api/sessions/${activeDetail.session.id}/segments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        speakerId,
+        start,
+        end: start + 6,
+        text,
+      }),
+    });
+    if (res.ok) {
+      const { segment } = await res.json();
+      setActiveDetail((prev) =>
+        prev && !prev.segments.some((s) => s.id === segment.id)
+          ? { ...prev, segments: [...prev.segments, segment] }
+          : prev
+      );
+    }
+  };
+
+  const handleGenerate = async (
+    outputs: SelectedOutputs,
+    customPreset: string,
+    customPrompt: string
+  ) => {
+    if (!activeDetail) return;
+    setErrorBanner(null);
+    setIsGenerating(true);
+    try {
+      const res = await fetch(`/api/sessions/${activeDetail.session.id}/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outputs, customPreset, customPrompt }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'OpenRouter synthesis failed');
+      setActiveDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              artifacts: { ...prev.artifacts, ...data.artifacts },
+            }
+          : prev
+      );
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleSaveArtifact = async (
+    type: ArtifactType,
+    content: GeneratedArtifactDTO['content']
+  ) => {
+    if (!activeDetail) return;
+    const res = await fetch(
+      `/api/sessions/${activeDetail.session.id}/artifacts/${type}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      }
+    );
+    if (res.ok) {
+      const { artifact } = await res.json();
+      setActiveDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              artifacts: { ...prev.artifacts, [type]: artifact },
+            }
+          : prev
+      );
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
+      {/* Top Bar Contract: 3 zones + responsive mobile hamburger menu */}
+      <header className="bg-white border-b border-[#E2E8F0] px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8 shrink-0 no-print relative z-30">
+        <a
+          href="#home"
+          onClick={(e) => {
+            e.preventDefault();
+            setTopView('home');
+            setMobileMenuOpen(false);
+          }}
+          aria-label="Minutly Home"
+          className="h-9 w-[104px] sm:w-[124px] overflow-hidden flex items-center justify-center shrink-0"
+        >
+          <img
+            src="/assets/aistudio/Gemini_Generated_Image_x9hpl3x9hpl3x9hp_ae7e73c1.jpeg"
+            alt="Minutly"
+            className="w-[124px] sm:w-[144px] max-w-none h-auto shrink-0 mix-blend-multiply"
+          />
+        </a>
+
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#475569]">
+          <button
+            type="button"
+            onClick={() => setTopView('home')}
+            className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#0F172A] cursor-pointer ${
+              topView === 'home'
+                ? 'text-[#0F172A] underline underline-offset-8 decoration-[#1D4ED8] decoration-2'
+                : ''
+            }`}
+          >
+            Home
+          </button>
+          <button
+            type="button"
+            onClick={handleOpenWorkspace}
+            className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#0F172A] cursor-pointer ${
+              topView === 'workspace'
+                ? 'text-[#0F172A] underline underline-offset-8 decoration-[#1D4ED8] decoration-2'
+                : ''
+            }`}
+          >
+            Workspace
+          </button>
+          <button
+            type="button"
+            onClick={() => setTopView('sessions')}
+            className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#0F172A] cursor-pointer ${
+              topView === 'sessions'
+                ? 'text-[#0F172A] underline underline-offset-8 decoration-[#1D4ED8] decoration-2'
+                : ''
+            }`}
+          >
+            Sessions
+          </button>
+          {setupUnlocked && (
+            <button
+              type="button"
+              onClick={() => setTopView('setup')}
+              className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#0F172A] cursor-pointer ${
+                topView === 'setup'
+                  ? 'text-[#0F172A] underline underline-offset-8 decoration-[#1D4ED8] decoration-2'
+                  : ''
+              }`}
+            >
+              Setup
+            </button>
+          )}
+        </nav>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              handleCreateSession('live');
+            }}
+            className="px-3.5 sm:px-4 py-2 text-xs font-medium bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span className="sm:hidden">New</span>
+            <span className="hidden sm:inline">New Session</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={mobileMenuOpen}
+            onClick={() => setMobileMenuOpen((prev) => !prev)}
+            className="md:hidden w-9 h-9 rounded-full bg-white border border-[#E2E8F0] text-[#0F172A] hover:bg-[#F8FAFC] flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile Hamburger Navigation Drawer */}
+      <AnimatePresence>
+        {mobileMenuOpen && (
+          <motion.nav
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            aria-label="Mobile navigation"
+            className="md:hidden bg-white border-b border-[#E2E8F0] px-4 py-3 space-y-1 shadow-sm no-print z-20"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setTopView('home');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                topView === 'home'
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+              }`}
+            >
+              Home
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                handleOpenWorkspace();
+              }}
+              className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                topView === 'workspace'
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+              }`}
+            >
+              Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTopView('sessions');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                topView === 'sessions'
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+              }`}
+            >
+              Sessions
+            </button>
+            {setupUnlocked && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTopView('setup');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  topView === 'setup'
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+                }`}
+              >
+                Setup
+              </button>
+            )}
+          </motion.nav>
+        )}
+      </AnimatePresence>
+
+      {/* Error Notice */}
+      {errorBanner && (
+        <div className="bg-[#FEF2F2] border-b border-[#FECACA] px-4 sm:px-6 py-2.5 flex items-center justify-between gap-4 text-xs text-[#991B1B] no-print">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 text-[#DC2626]" />
+            <span className="truncate">{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="font-medium underline shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {topView === 'sessions' ? (
+        <main className="flex-1">
+          <SessionsView
+            sessions={sessions}
+            activeSessionId={activeDetail?.session.id}
+            onOpenSession={handleOpenSessionFromList}
+            onCreateSession={() => handleCreateSession('live')}
+            onRenameSession={handleRenameSessionById}
+            onDeleteSession={handleDeleteSession}
+          />
+        </main>
+      ) : topView === 'setup' && setupUnlocked ? (
+        <main className="flex-1">
+          <SetupGuideView capabilities={capabilities} />
+        </main>
+      ) : topView === 'home' || (topView === 'setup' && !setupUnlocked) ? (
+        <main className="flex-1">
+          <HomeView
+            onStartSession={(sourceType) => handleCreateSession(sourceType || 'live')}
+            onOpenWorkspace={handleOpenWorkspace}
+            onOpenSetup={() => setTopView('setup')}
+            hasExistingSessions={sessions.length > 0}
+            setupUnlocked={setupUnlocked}
+            onShowToast={showToast}
+          />
+        </main>
+      ) : (
+        <div className="flex-1 flex min-h-0 relative">
+          {/* Responsive Session Library Sidebar (Drawer on mobile/tablet, docked on lg+) */}
+          {sidebarOpen && (
+            <>
+              <div
+                onClick={() => setSidebarOpen(false)}
+                className="fixed inset-0 bg-[#0F172A]/35 z-40 lg:hidden no-print"
+                aria-hidden="true"
+              />
+              <aside className="fixed inset-y-0 left-0 z-50 w-72 lg:static lg:z-auto lg:w-64 bg-white border-r border-[#E2E8F0] flex flex-col shrink-0 no-print shadow-xl lg:shadow-none">
+                <div className="px-4 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#0F172A]">
+                    Session History
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(false)}
+                    title="Collapse sidebar"
+                    className="text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  >
+                    <PanelLeftClose className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto divide-y divide-[#F1F5F9]">
+                  {sessions.length === 0 ? (
+                    <div className="p-4 text-xs text-[#64748B]">
+                      No sessions yet. Click New Session to start.
+                    </div>
+                  ) : (
+                    sessions.map((s) => {
+                      const isActive = activeDetail?.session.id === s.id;
+                      return (
+                        <div
+                          key={s.id}
+                          className={`px-4 py-3 flex items-start justify-between gap-2 cursor-pointer transition-colors ${
+                            isActive ? 'bg-[#EFF6FF]' : 'hover:bg-[#F8FAFC]'
+                          }`}
+                          onClick={() => {
+                            loadSessionDetail(s.id);
+                            if (window.innerWidth < 1024) setSidebarOpen(false);
+                          }}
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div
+                              className={`text-xs font-medium truncate ${
+                                isActive ? 'text-[#1D4ED8]' : 'text-[#0F172A]'
+                              }`}
+                            >
+                              {s.title}
+                            </div>
+                            <div className="text-[11px] text-[#64748B] flex items-center gap-1.5">
+                              <span>{s.sourceType}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="tabular-nums">
+                                {new Date(s.updatedAt).toLocaleDateString()}
+                              </span>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            aria-label={`Delete ${s.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteSession(s.id);
+                            }}
+                            className="text-[#94A3B8] hover:text-[#DC2626] p-1 shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </aside>
+            </>
+          )}
+
+          {/* Main Studio Canvas */}
+          <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-5 overflow-y-auto">
+            {loadingSession ? (
+              <div className="max-w-4xl space-y-4 animate-pulse">
+                <div className="h-7 bg-[#E2E8F0] rounded w-72" />
+                <div className="h-36 bg-white border border-[#E2E8F0] rounded-xl" />
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                  <div className="h-96 bg-white border border-[#E2E8F0] rounded-xl" />
+                  <div className="h-96 bg-white border border-[#E2E8F0] rounded-xl" />
+                </div>
+              </div>
+            ) : !activeDetail ? (
+              <div className="max-w-xl mx-auto my-16 bg-white border border-[#E2E8F0] rounded-[28px] p-8 text-center space-y-4 shadow-[0_20px_50px_-20px_rgba(15,23,42,0.08)]">
+                <h1 className="text-xl font-bold tracking-tight text-[#0F172A]">
+                  Create your first intelligence session
+                </h1>
+                <p className="text-sm text-[#475569] leading-relaxed">
+                  Capture live tab or microphone audio from Google Meet, Zoom, or Teams, upload
+                  lecture or meeting recordings, or import existing transcripts.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCreateSession('live')}
+                    className="px-5 py-2.5 text-xs font-medium bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] transition-colors cursor-pointer"
+                  >
+                    Capture Live Call
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCreateSession('upload')}
+                    className="px-4 py-2.5 text-xs font-medium bg-white border border-[#E2E8F0] text-[#0F172A] rounded-full hover:bg-[#F8FAFC] transition-colors cursor-pointer"
+                  >
+                    Upload Audio or Video
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCreateSession('manual')}
+                    className="px-4 py-2.5 text-xs font-medium bg-white border border-[#E2E8F0] text-[#0F172A] rounded-full hover:bg-[#F8FAFC] transition-colors cursor-pointer"
+                  >
+                    Import Transcript
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Session Header & Details Bar */}
+                <div className="space-y-3 no-print">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      {!sidebarOpen && (
+                        <button
+                          type="button"
+                          onClick={() => setSidebarOpen(true)}
+                          title="Show session history"
+                          className="p-2 bg-white border border-[#E2E8F0] rounded-full text-[#475569] hover:text-[#0F172A] shrink-0 cursor-pointer"
+                        >
+                          <PanelLeftOpen className="w-4 h-4" />
+                        </button>
+                      )}
+
+                      {editingTitle ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            setEditingTitle(false);
+                            if (titleDraft.trim()) {
+                              handleRenameSessionById(activeDetail.session.id, titleDraft.trim());
+                            }
+                          }}
+                          className="flex items-center gap-1.5 flex-1 max-w-md"
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={titleDraft}
+                            onChange={(e) => setTitleDraft(e.target.value)}
+                            onBlur={() => {
+                              setEditingTitle(false);
+                              if (
+                                titleDraft.trim() &&
+                                titleDraft.trim() !== activeDetail.session.title
+                              ) {
+                                handleRenameSessionById(
+                                  activeDetail.session.id,
+                                  titleDraft.trim()
+                                );
+                              }
+                            }}
+                            className="flex-1 min-w-0 text-base sm:text-xl font-bold text-[#0F172A] bg-white border border-[#CBD5E1] rounded-xl px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                          />
+                        </form>
+                      ) : (
+                        <div className="flex items-center gap-2 min-w-0">
+                          <h1
+                            onClick={() => setEditingTitle(true)}
+                            title="Click to rename session"
+                            className="text-lg sm:text-xl font-bold text-[#0F172A] truncate cursor-pointer hover:text-[#1D4ED8] transition-colors"
+                          >
+                            {activeDetail.session.title}
+                          </h1>
+                          <button
+                            type="button"
+                            onClick={() => setEditingTitle(true)}
+                            aria-label="Rename session"
+                            className="p-1.5 rounded-full bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] shrink-0 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                      <div className="text-xs text-[#475569] hidden sm:flex items-center gap-2">
+                        <span>{capabilities?.mongoConnected ? 'MongoDB' : 'Local Store'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>OpenRouter STT & AI</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSavingDetails}
+                        onClick={handleSaveSessionDetails}
+                        className="px-3.5 py-1.5 text-xs font-medium bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        {isSavingDetails ? 'Saving...' : 'Save Session'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Compact Session Details / Context Field */}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 bg-white border border-[#E2E8F0] rounded-2xl px-4 py-2.5">
+                    <label
+                      htmlFor="session-context-notes"
+                      className="text-xs font-medium text-[#475569] whitespace-nowrap shrink-0"
+                    >
+                      Session Details:
+                    </label>
+                    <input
+                      id="session-context-notes"
+                      type="text"
+                      value={notesDraft}
+                      onChange={(e) => setNotesDraft(e.target.value)}
+                      onBlur={() => {
+                        if (notesDraft.trim() !== (activeDetail.session.notes || '')) {
+                          handleUpdateSessionPatch({ notes: notesDraft.trim() });
+                        }
+                      }}
+                      placeholder="Add meeting agenda, course name, organizer, or context..."
+                      className="flex-1 min-w-0 text-xs text-[#0F172A] placeholder:text-[#94A3B8] bg-transparent focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Capture / Upload / Import Bar */}
+                <div className="no-print">
+                  <CapturePanel
+                    session={activeDetail.session}
+                    isCapturing={isCapturing}
+                    onStartLiveCapture={startLiveCapture}
+                    onStopLiveCapture={stopLiveCapture}
+                    audioLevel={audioLevel}
+                    captureElapsedSec={captureElapsedSec}
+                    captureMode={captureMode}
+                    displayCaptureBlocked={displayCaptureBlocked}
+                    onUploadMedia={handleUploadMedia}
+                    onCancelUpload={handleCancelUpload}
+                    isUploading={isUploading}
+                    uploadProgress={uploadProgress}
+                    uploadStage={uploadStage}
+                    uploadingFileName={uploadingFileName}
+                    onSubmitManualTranscript={handleSubmitManualTranscript}
+                    isParsingManual={isParsingManual}
+                    onUpdateParticipants={(participants) =>
+                      handleUpdateSessionPatch({ participants })
+                    }
+                    onUpdateSourceTab={(tab: InputSourceType) =>
+                      handleUpdateSessionPatch({ sourceType: tab })
+                    }
+                  />
+                </div>
+
+                {/* Split Studio Workspace */}
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+                  <div className="xl:col-span-5 no-print">
+                    <TranscriptPane
+                      session={activeDetail.session}
+                      segments={activeDetail.segments}
+                      highlightedTimeSec={highlightedTimeSec}
+                      onRenameSpeaker={handleRenameSpeaker}
+                      onClearSpeakerMap={handleClearSpeakerMap}
+                      onUpdateSegment={handleUpdateSegment}
+                      onDeleteSegment={handleDeleteSegment}
+                      onClearSegments={handleClearSegments}
+                      onAddSegment={handleAddSegment}
+                    />
+                  </div>
+
+                  <div className="xl:col-span-7 print-full">
+                    <ArtifactStudio
+                      session={activeDetail.session}
+                      segments={activeDetail.segments}
+                      artifacts={activeDetail.artifacts}
+                      capabilities={capabilities}
+                      isGenerating={isGenerating}
+                      onUpdateOutputsConfig={(patch) => handleUpdateSessionPatch(patch)}
+                      onGenerate={handleGenerate}
+                      onSaveArtifact={handleSaveArtifact}
+                      onJumpToTimestamp={(sec) => {
+                        setHighlightedTimeSec(null);
+                        requestAnimationFrame(() => setHighlightedTimeSec(sec));
+                      }}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+          </main>
+        </div>
+      )}
+
+      {/* Editorial Floating Toast Notification */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.id}
+            role="status"
+            aria-live="polite"
+            initial={{ opacity: 0, y: 16, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed bottom-6 right-6 z-50 max-w-sm w-[calc(100vw-3rem)] bg-[#0F172A] text-white border border-white/10 rounded-2xl p-4 shadow-[0_24px_60px_-15px_rgba(15,23,42,0.42)] flex items-start gap-3 no-print"
+          >
+            <div
+              className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                toast.variant === 'info'
+                  ? 'bg-[#1D4ED8]/20 text-[#60A5FA]'
+                  : 'bg-[#16A34A]/20 text-[#4ADE80]'
+              }`}
+            >
+              {toast.variant === 'info' ? (
+                <ShieldCheck className="w-4 h-4" />
+              ) : (
+                <Check className="w-4 h-4" />
+              )}
+            </div>
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-xs font-semibold text-white">{toast.title}</div>
+              {toast.description && (
+                <p className="text-[11px] text-slate-300 leading-relaxed">{toast.description}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Dismiss notification"
+              className="text-slate-400 hover:text-white p-0.5 shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
