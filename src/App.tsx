@@ -20,6 +20,7 @@ import { ArtifactStudio } from './components/ArtifactStudio';
 import { SetupGuideView } from './components/SetupGuideView';
 import { HomeView } from './components/HomeView';
 import { SessionsView } from './components/SessionsView';
+import { QuickListenDock } from './components/QuickListenDock';
 import type {
   ArtifactType,
   GeneratedArtifactDTO,
@@ -75,6 +76,7 @@ export default function App() {
   const [captureMode, setCaptureMode] = useState<'tab' | 'mic' | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
   const [captureElapsedSec, setCaptureElapsedSec] = useState(0);
+  const [pendingLiveChunks, setPendingLiveChunks] = useState(0);
   const [displayCaptureBlocked, setDisplayCaptureBlocked] = useState<boolean>(() => {
     try {
       const fp = (document as any).featurePolicy || (document as any).permissionsPolicy;
@@ -105,13 +107,14 @@ export default function App() {
   const [isSavingDetails, setIsSavingDetails] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const zeroGainRef = useRef<GainNode | null>(null);
+  const flushLiveAudioRef = useRef<((force?: boolean) => void) | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
   const captureActiveRef = useRef<boolean>(false);
-  const sliceTimeoutRef = useRef<number | null>(null);
   const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
   const uploadCancelledRef = useRef<boolean>(false);
 
@@ -176,9 +179,12 @@ export default function App() {
         if (!prev || prev.session.id !== segment.sessionId) return prev;
         const exists = prev.segments.some((s) => s.id === segment.id);
         if (exists) return prev;
+        const nextSegments = [...prev.segments, segment].sort(
+          (a, b) => a.orderIndex - b.orderIndex || a.start - b.start
+        );
         return {
           ...prev,
-          segments: [...prev.segments, segment],
+          segments: nextSegments,
         };
       });
     });
@@ -226,7 +232,21 @@ export default function App() {
       );
     });
 
+    socket.on('capture:status', ({ status }: { status: SessionDTO['status'] }) => {
+      setActiveDetail((prev) =>
+        prev ? { ...prev, session: { ...prev.session, status } } : prev
+      );
+      if (status === 'ready') {
+        setPendingLiveChunks(0);
+      }
+    });
+
+    socket.on('capture:chunk_done', () => {
+      setPendingLiveChunks((c) => Math.max(0, c - 1));
+    });
+
     socket.on('capture:error', ({ error }: { error: string }) => {
+      setPendingLiveChunks((c) => Math.max(0, c - 1));
       setErrorBanner(error);
     });
 
@@ -249,7 +269,7 @@ export default function App() {
       ) {
         return;
       }
-      if (e.key.length !== 1) return;
+      if (e.key.length !== 1 || e.key === '\\') return;
 
       const nextBuffer = (cheatBufferRef.current + e.key.toLowerCase()).slice(
         -SETUP_CHEAT_CODE.length
@@ -338,15 +358,35 @@ export default function App() {
 
   const stopLiveCapture = useCallback(() => {
     captureActiveRef.current = false;
-    if (sliceTimeoutRef.current) {
-      window.clearTimeout(sliceTimeoutRef.current);
-      sliceTimeoutRef.current = null;
+
+    // Flush any remaining buffered speech synchronously BEFORE telling server capture stopped
+    if (flushLiveAudioRef.current) {
+      try {
+        flushLiveAudioRef.current(true);
+      } catch {
+        // ignore flush error on teardown
+      }
+      flushLiveAudioRef.current = null;
     }
 
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
+    if (processorRef.current) {
+      processorRef.current.onaudioprocess = null;
+      try {
+        processorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      processorRef.current = null;
     }
-    mediaRecorderRef.current = null;
+
+    if (zeroGainRef.current) {
+      try {
+        zeroGainRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      zeroGainRef.current = null;
+    }
 
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -407,8 +447,20 @@ export default function App() {
       const audioStream = new MediaStream(rawStream.getAudioTracks());
       streamRef.current = audioStream;
 
+      const TARGET_SAMPLE_RATE = 16000;
+      const PRE_ROLL_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.75); // 0.75s pre-roll so word starts never clip
+      const OVERLAP_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.8); // 0.8s overlap across forced splits
+      const MIN_FLUSH_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 4.0); // 4.0s min before pause flush (protects Groq 10 RPM)
+      const MAX_FLUSH_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 9.0); // 9.0s max window (~6.7 RPM max)
+      const MIN_FINAL_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.25); // flush tail down to 250ms on Stop
+
       const audioCtx = new AudioContext();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
       audioCtxRef.current = audioCtx;
+      const sourceSampleRate = audioCtx.sampleRate;
+
       const source = audioCtx.createMediaStreamSource(audioStream);
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 256;
@@ -423,54 +475,226 @@ export default function App() {
       };
       updateLevel();
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : 'audio/webm';
-
       socketRef.current?.emit('session:join', { sessionId: activeDetail.session.id });
       socketRef.current?.emit('capture:start', { sessionId: activeDetail.session.id });
 
       captureActiveRef.current = true;
       const sessionIdForCapture = activeDetail.session.id;
+      const captureStartedMs = performance.now();
 
-      const startSliceRecorder = () => {
-        if (!captureActiveRef.current || !streamRef.current) return;
-        const recorder = new MediaRecorder(streamRef.current, { mimeType });
-        mediaRecorderRef.current = recorder;
-        const chunks: Blob[] = [];
-
-        recorder.ondataavailable = (evt) => {
-          if (evt.data && evt.data.size > 0) chunks.push(evt.data);
-        };
-
-        recorder.onstop = async () => {
-          if (chunks.length > 0 && socketRef.current) {
-            const blob = new Blob(chunks, { type: mimeType });
-            const buffer = await blob.arrayBuffer();
-            socketRef.current.emit('audio:chunk', {
-              sessionId: sessionIdForCapture,
-              chunk: buffer,
-              mimeType,
-            });
+      const downsampleTo16kInt16 = (input: Float32Array, inRate: number): Int16Array => {
+        if (inRate === TARGET_SAMPLE_RATE) {
+          const out = new Int16Array(input.length);
+          for (let i = 0; i < input.length; i++) {
+            const s = Math.max(-1, Math.min(1, input[i]));
+            out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
           }
-          if (captureActiveRef.current) {
-            startSliceRecorder();
+          return out;
+        }
+        const ratio = inRate / TARGET_SAMPLE_RATE;
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const out = new Int16Array(outLen);
+        let offsetBuffer = 0;
+        for (let i = 0; i < outLen; i++) {
+          const nextOffsetBuffer = Math.min(input.length, Math.round((i + 1) * ratio));
+          let accum = 0;
+          let count = 0;
+          for (let j = offsetBuffer; j < nextOffsetBuffer; j++) {
+            accum += input[j];
+            count++;
           }
-        };
-
-        recorder.start();
-        sliceTimeoutRef.current = window.setTimeout(() => {
-          if (recorder.state !== 'inactive') {
-            recorder.stop();
-          }
-        }, 5000);
+          const sample = count > 0 ? accum / count : input[Math.min(offsetBuffer, input.length - 1)] || 0;
+          const clamped = Math.max(-1, Math.min(1, sample));
+          out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+          offsetBuffer = nextOffsetBuffer;
+        }
+        return out;
       };
+
+      const encodeWav16k = (samples: Int16Array): ArrayBuffer => {
+        const buffer = new ArrayBuffer(44 + samples.length * 2);
+        const view = new DataView(buffer);
+        const writeAscii = (offset: number, str: string) => {
+          for (let i = 0; i < str.length; i++) {
+            view.setUint8(offset + i, str.charCodeAt(i));
+          }
+        };
+        writeAscii(0, 'RIFF');
+        view.setUint32(4, 36 + samples.length * 2, true);
+        writeAscii(8, 'WAVE');
+        writeAscii(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM
+        view.setUint16(22, 1, true); // Mono
+        view.setUint32(24, TARGET_SAMPLE_RATE, true);
+        view.setUint32(28, TARGET_SAMPLE_RATE * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeAscii(36, 'data');
+        view.setUint32(40, samples.length * 2, true);
+        new Int16Array(buffer, 44).set(samples);
+        return buffer;
+      };
+
+      let preRoll = new Int16Array(0);
+      let activeParts: Int16Array[] = [];
+      let activeSampleCount = 0;
+      let hasSpeech = false;
+      let chunkPeak = 0;
+      let noiseFloor = 0.0012;
+      let lastSpeechMs = 0;
+      let chunkStartOffsetSec = 0;
+      let chunkOverlapSec = 0;
+
+      const concatSamples = (parts: Int16Array[], total: number): Int16Array => {
+        const merged = new Int16Array(total);
+        let offset = 0;
+        for (const p of parts) {
+          merged.set(p, offset);
+          offset += p.length;
+        }
+        return merged;
+      };
+
+      const emitBufferedChunk = (keepOverlap: boolean) => {
+        if (activeSampleCount === 0 || !socketRef.current) return;
+        const minRequired = keepOverlap ? MIN_FLUSH_SAMPLES : MIN_FINAL_SAMPLES;
+        if (activeSampleCount < minRequired) {
+          activeParts = [];
+          activeSampleCount = 0;
+          hasSpeech = false;
+          chunkPeak = 0;
+          return;
+        }
+        // Skip near-digital-zero clips so silence doesn't waste free-tier STT quota
+        if (chunkPeak < 0.0035 && !keepOverlap) {
+          activeParts = [];
+          activeSampleCount = 0;
+          hasSpeech = false;
+          chunkPeak = 0;
+          return;
+        }
+
+        const fullSamples = concatSamples(activeParts, activeSampleCount);
+        const wavBuffer = encodeWav16k(fullSamples);
+
+        setPendingLiveChunks((c) => c + 1);
+        socketRef.current.emit('audio:chunk', {
+          sessionId: sessionIdForCapture,
+          chunk: wavBuffer,
+          mimeType: 'audio/wav',
+          startOffsetSec: Number(chunkStartOffsetSec.toFixed(2)),
+          overlapSec: Number(chunkOverlapSec.toFixed(2)),
+        });
+
+        const nowElapsedSec = (performance.now() - captureStartedMs) / 1000;
+        if (keepOverlap && fullSamples.length > OVERLAP_SAMPLES) {
+          const tail = fullSamples.slice(fullSamples.length - OVERLAP_SAMPLES);
+          activeParts = [tail];
+          activeSampleCount = tail.length;
+          hasSpeech = true;
+          chunkOverlapSec = OVERLAP_SAMPLES / TARGET_SAMPLE_RATE;
+          chunkStartOffsetSec = Math.max(0, nowElapsedSec - chunkOverlapSec);
+          chunkPeak = 0.01;
+        } else {
+          const tailCount = Math.min(PRE_ROLL_SAMPLES, fullSamples.length);
+          preRoll = fullSamples.slice(fullSamples.length - tailCount);
+          activeParts = [];
+          activeSampleCount = 0;
+          hasSpeech = false;
+          chunkOverlapSec = 0;
+          chunkPeak = 0;
+        }
+      };
+
+      flushLiveAudioRef.current = (force = false) => {
+        if (force) {
+          emitBufferedChunk(false);
+        }
+      };
+
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      const zeroGain = audioCtx.createGain();
+      zeroGain.gain.value = 0;
+      processorRef.current = processor;
+      zeroGainRef.current = zeroGain;
+
+      processor.onaudioprocess = (evt) => {
+        if (!captureActiveRef.current) return;
+        const input = evt.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < input.length; i++) {
+          const v = input[i];
+          const abs = v < 0 ? -v : v;
+          if (abs > peak) peak = abs;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / input.length);
+        const now = performance.now();
+
+        // Adapt noise floor gently during quiet moments while staying sensitive to soft voices
+        if (rms < noiseFloor * 1.4) {
+          noiseFloor = noiseFloor * 0.92 + rms * 0.08;
+        }
+        const speechThreshold = Math.max(0.001, Math.min(0.0045, noiseFloor * 2.2));
+        const isSpeech = rms > speechThreshold || peak > 0.0065;
+
+        const pcm16 = downsampleTo16kInt16(input, sourceSampleRate);
+
+        if (isSpeech) {
+          lastSpeechMs = now;
+          if (peak > chunkPeak) chunkPeak = peak;
+        }
+
+        if (!hasSpeech) {
+          if (isSpeech) {
+            hasSpeech = true;
+            chunkPeak = Math.max(chunkPeak, peak);
+            const preRollSec = preRoll.length / TARGET_SAMPLE_RATE;
+            chunkStartOffsetSec = Math.max(0, (now - captureStartedMs) / 1000 - preRollSec);
+            chunkOverlapSec = 0;
+            if (preRoll.length > 0) {
+              activeParts.push(preRoll);
+              activeSampleCount += preRoll.length;
+              preRoll = new Int16Array(0);
+            }
+            activeParts.push(pcm16);
+            activeSampleCount += pcm16.length;
+          } else {
+            // Maintain rolling pre-roll buffer while idle
+            const combined = new Int16Array(preRoll.length + pcm16.length);
+            combined.set(preRoll, 0);
+            combined.set(pcm16, preRoll.length);
+            preRoll =
+              combined.length > PRE_ROLL_SAMPLES
+                ? combined.slice(combined.length - PRE_ROLL_SAMPLES)
+                : combined;
+          }
+          return;
+        }
+
+        activeParts.push(pcm16);
+        activeSampleCount += pcm16.length;
+
+        const silentForMs = now - lastSpeechMs;
+        if (activeSampleCount >= MAX_FLUSH_SAMPLES) {
+          // Continuous monologue: flush with 0.8s overlap so no boundary word is lost
+          emitBufferedChunk(true);
+        } else if (activeSampleCount >= MIN_FLUSH_SAMPLES && silentForMs >= 800) {
+          // Natural pause after >= 4s of speech: flush cleanly with zero overlap needed
+          emitBufferedChunk(false);
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(zeroGain);
+      zeroGain.connect(audioCtx.destination);
 
       audioStream.getAudioTracks()[0].onended = () => {
         stopLiveCapture();
       };
 
-      startSliceRecorder();
       setCaptureElapsedSec(0);
       timerRef.current = window.setInterval(() => {
         setCaptureElapsedSec((s) => s + 1);
@@ -843,7 +1067,9 @@ export default function App() {
   const handleGenerate = async (
     outputs: SelectedOutputs,
     customPreset: string,
-    customPrompt: string
+    customPrompt: string,
+    customTemplateContent?: string,
+    customTemplateName?: string
   ) => {
     if (!activeDetail) return;
     setErrorBanner(null);
@@ -852,10 +1078,16 @@ export default function App() {
       const res = await fetch(`/api/sessions/${activeDetail.session.id}/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ outputs, customPreset, customPrompt }),
+        body: JSON.stringify({
+          outputs,
+          customPreset,
+          customPrompt,
+          customTemplateContent,
+          customTemplateName,
+        }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'OpenRouter synthesis failed');
+      if (!res.ok) throw new Error(data.error || 'AI synthesis failed');
       setActiveDetail((prev) =>
         prev
           ? {
@@ -1307,7 +1539,7 @@ export default function App() {
                       <div className="text-xs text-[#475569] hidden sm:flex items-center gap-2">
                         <span>{capabilities?.mongoConnected ? 'MongoDB' : 'Local Store'}</span>
                         <span aria-hidden="true">·</span>
-                        <span>OpenRouter STT & AI</span>
+                        <span>Groq STT & GPT-OSS AI</span>
                       </div>
                       <button
                         type="button"
@@ -1380,6 +1612,11 @@ export default function App() {
                       session={activeDetail.session}
                       segments={activeDetail.segments}
                       highlightedTimeSec={highlightedTimeSec}
+                      isCapturing={isCapturing}
+                      isLiveTranscribing={pendingLiveChunks > 0}
+                      audioLevel={audioLevel}
+                      captureElapsedSec={captureElapsedSec}
+                      onShowToast={showToast}
                       onRenameSpeaker={handleRenameSpeaker}
                       onClearSpeakerMap={handleClearSpeakerMap}
                       onUpdateSegment={handleUpdateSegment}
@@ -1403,6 +1640,7 @@ export default function App() {
                         setHighlightedTimeSec(null);
                         requestAnimationFrame(() => setHighlightedTimeSec(sec));
                       }}
+                      onShowToast={showToast}
                     />
                   </div>
                 </div>
@@ -1412,6 +1650,12 @@ export default function App() {
         </div>
       )}
 
+      {/* Persistent Floating Quick-Listen & Instant Answer Hover Dock */}
+      <QuickListenDock
+        displayCaptureBlocked={displayCaptureBlocked}
+        onShowToast={showToast}
+      />
+
       {/* Editorial Floating Toast Notification */}
       <AnimatePresence>
         {toast && (
@@ -1419,11 +1663,11 @@ export default function App() {
             key={toast.id}
             role="status"
             aria-live="polite"
-            initial={{ opacity: 0, y: 16, scale: 0.96 }}
+            initial={{ opacity: 0, y: -12, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            exit={{ opacity: 0, y: -10, scale: 0.96 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed bottom-6 right-6 z-50 max-w-sm w-[calc(100vw-3rem)] bg-[#0F172A] text-white border border-white/10 rounded-2xl p-4 shadow-[0_24px_60px_-15px_rgba(15,23,42,0.42)] flex items-start gap-3 no-print"
+            className="fixed top-16 right-6 z-50 max-w-sm w-[calc(100vw-3rem)] bg-[#0F172A] text-white border border-white/10 rounded-2xl p-4 shadow-[0_24px_60px_-15px_rgba(15,23,42,0.42)] flex items-start gap-3 no-print"
           >
             <div
               className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${

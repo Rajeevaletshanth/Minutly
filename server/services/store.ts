@@ -6,12 +6,15 @@ import { SessionModel } from '../models/Session.ts';
 import { TranscriptSegmentModel } from '../models/TranscriptSegment.ts';
 import { GeneratedArtifactModel } from '../models/GeneratedArtifact.ts';
 import { NewsletterModel } from '../models/Newsletter.ts';
+import { CustomTemplateModel } from '../models/CustomTemplate.ts';
 import type {
   ArtifactType,
+  CustomTemplateDTO,
   GeneratedArtifactDTO,
   LlmProvider,
   SessionDetailDTO,
   SessionDTO,
+  TemplateSourceFormat,
   TranscriptSegmentDTO,
 } from '../../src/types/session.ts';
 
@@ -27,6 +30,7 @@ interface LocalDatabase {
   segments: TranscriptSegmentDTO[];
   artifacts: GeneratedArtifactDTO[];
   newsletters: NewsletterSubscriberDTO[];
+  customTemplates: CustomTemplateDTO[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -46,6 +50,7 @@ function createStarterSeed(): LocalDatabase {
     segments: [],
     artifacts: [],
     newsletters: [],
+    customTemplates: [],
   };
 }
 
@@ -64,6 +69,7 @@ function readLocalDb(): LocalDatabase {
       segments: parsed.segments || [],
       artifacts: parsed.artifacts || [],
       newsletters: parsed.newsletters || [],
+      customTemplates: parsed.customTemplates || [],
     };
   } catch {
     const seed = createStarterSeed();
@@ -563,3 +569,238 @@ export async function subscribeNewsletter(
   writeLocalDb(db);
   return { alreadySubscribed: false, subscriber };
 }
+
+const TEMPLATES_BIN_DIR = path.resolve(DATA_DIR, 'templates');
+const STAGED_UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+
+function ensureTemplatesBinDir(): void {
+  ensureDataDir();
+  if (!fs.existsSync(TEMPLATES_BIN_DIR)) {
+    fs.mkdirSync(TEMPLATES_BIN_DIR, { recursive: true });
+  }
+}
+
+function resolveTemplateBinPath(templateId: string): string {
+  const safeName = templateId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const resolved = path.resolve(TEMPLATES_BIN_DIR, `${safeName}.bin`);
+  if (!resolved.startsWith(TEMPLATES_BIN_DIR + path.sep)) {
+    throw new Error('Invalid template binary path.');
+  }
+  return resolved;
+}
+
+export function stageUploadedTemplateBinary(buffer: Buffer): string {
+  if (!fs.existsSync(STAGED_UPLOADS_DIR)) {
+    fs.mkdirSync(STAGED_UPLOADS_DIR, { recursive: true });
+  }
+  const key = uuidv4();
+  const target = path.resolve(STAGED_UPLOADS_DIR, `tpl-stage-${key}.bin`);
+  if (!target.startsWith(STAGED_UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid staged template path.');
+  }
+  fs.writeFileSync(target, buffer);
+  return key;
+}
+
+export function consumeStagedTemplateBinary(stagedKey: string): Buffer | null {
+  const clean = String(stagedKey || '').trim();
+  if (!/^[0-9a-f-]{36}$/i.test(clean)) return null;
+  const target = path.resolve(STAGED_UPLOADS_DIR, `tpl-stage-${clean}.bin`);
+  if (!target.startsWith(STAGED_UPLOADS_DIR + path.sep) || !fs.existsSync(target)) {
+    return null;
+  }
+  try {
+    const buf = fs.readFileSync(target);
+    fs.unlinkSync(target);
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+function docToCustomTemplateDTO(doc: any): CustomTemplateDTO {
+  const validFormats: TemplateSourceFormat[] = ['custom', 'pdf', 'docx', 'xlsx', 'txt'];
+  const sourceFormat: TemplateSourceFormat = validFormats.includes(doc.sourceFormat)
+    ? doc.sourceFormat
+    : 'custom';
+  const hasBin = Boolean(doc.hasStyledBinary || doc.originalFileBase64);
+  return {
+    id: String(doc.templateId),
+    name: String(doc.name || 'Untitled Template'),
+    prompt: String(doc.prompt || ''),
+    templateContent: String(doc.templateContent || ''),
+    sourceFormat,
+    originalFileName: doc.originalFileName ? String(doc.originalFileName) : undefined,
+    originalMimeType: doc.originalMimeType ? String(doc.originalMimeType) : undefined,
+    hasStyledBinary: hasBin,
+    createdAt: new Date(doc.createdAt || Date.now()).toISOString(),
+    updatedAt: new Date(doc.updatedAt || Date.now()).toISOString(),
+  };
+}
+
+export async function listCustomTemplates(): Promise<CustomTemplateDTO[]> {
+  if (mongoConnected) {
+    const docs = await CustomTemplateModel.find({}, { originalFileBase64: 0 })
+      .sort({ updatedAt: -1 })
+      .lean();
+    return docs.map(docToCustomTemplateDTO);
+  }
+  const db = readLocalDb();
+  return [...(db.customTemplates || [])].sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  );
+}
+
+export async function getCustomTemplate(templateId: string): Promise<CustomTemplateDTO | null> {
+  const safeId = String(templateId || '').trim();
+  if (!safeId) return null;
+  if (mongoConnected) {
+    const doc = await CustomTemplateModel.findOne(
+      { templateId: safeId },
+      { originalFileBase64: 0 }
+    ).lean();
+    return doc ? docToCustomTemplateDTO(doc) : null;
+  }
+  const db = readLocalDb();
+  return (db.customTemplates || []).find((t) => t.id === safeId) || null;
+}
+
+export async function getCustomTemplateBinary(templateId: string): Promise<{
+  template: CustomTemplateDTO;
+  buffer: Buffer;
+} | null> {
+  const safeId = String(templateId || '').trim();
+  if (!safeId) return null;
+
+  if (mongoConnected) {
+    const doc: any = await CustomTemplateModel.findOne({ templateId: safeId }).lean();
+    if (!doc) return null;
+    const base64 = typeof doc.originalFileBase64 === 'string' ? doc.originalFileBase64 : '';
+    if (!base64) return null;
+    return {
+      template: docToCustomTemplateDTO(doc),
+      buffer: Buffer.from(base64, 'base64'),
+    };
+  }
+
+  const db = readLocalDb();
+  const tpl = (db.customTemplates || []).find((t) => t.id === safeId);
+  if (!tpl) return null;
+  const binPath = resolveTemplateBinPath(safeId);
+  if (!fs.existsSync(binPath)) return null;
+  return {
+    template: tpl,
+    buffer: fs.readFileSync(binPath),
+  };
+}
+
+export async function upsertCustomTemplate(input: {
+  id?: string;
+  name: string;
+  prompt: string;
+  templateContent: string;
+  sourceFormat?: TemplateSourceFormat;
+  originalFileName?: string;
+  originalMimeType?: string;
+  binaryBuffer?: Buffer | null;
+}): Promise<CustomTemplateDTO> {
+  const now = new Date().toISOString();
+  const validFormats: TemplateSourceFormat[] = ['custom', 'pdf', 'docx', 'xlsx', 'txt'];
+  const sourceFormat: TemplateSourceFormat = validFormats.includes(input.sourceFormat || 'custom')
+    ? (input.sourceFormat as TemplateSourceFormat)
+    : 'custom';
+
+  const templateId =
+    typeof input.id === 'string' && input.id.trim()
+      ? input.id.trim().slice(0, 100)
+      : `tpl-${uuidv4()}`;
+  const cleanName = String(input.name || '').trim().slice(0, 140) || 'Custom Template';
+  const cleanPrompt = String(input.prompt || '').trim().slice(0, 8000);
+  const cleanContent = String(input.templateContent || '').slice(0, 40000);
+  const cleanFileName = input.originalFileName
+    ? String(input.originalFileName).trim().slice(0, 260)
+    : undefined;
+  const cleanMimeType = input.originalMimeType
+    ? String(input.originalMimeType).trim().slice(0, 180)
+    : undefined;
+
+  if (mongoConnected) {
+    const updateDoc: Record<string, any> = {
+      templateId,
+      name: cleanName,
+      prompt: cleanPrompt,
+      templateContent: cleanContent,
+      sourceFormat,
+      originalFileName: cleanFileName || '',
+    };
+    if (cleanMimeType) {
+      updateDoc.originalMimeType = cleanMimeType;
+    }
+    if (input.binaryBuffer && input.binaryBuffer.length > 0) {
+      updateDoc.originalFileBase64 = input.binaryBuffer.toString('base64');
+      updateDoc.hasStyledBinary = true;
+    }
+    const doc = await CustomTemplateModel.findOneAndUpdate(
+      { templateId },
+      updateDoc,
+      { upsert: true, new: true, setDefaultsOnInsert: true, projection: { originalFileBase64: 0 } }
+    ).lean();
+    return docToCustomTemplateDTO(doc);
+  }
+
+  ensureTemplatesBinDir();
+  const binPath = resolveTemplateBinPath(templateId);
+  if (input.binaryBuffer && input.binaryBuffer.length > 0) {
+    fs.writeFileSync(binPath, input.binaryBuffer);
+  }
+  const hasStyledBinary = fs.existsSync(binPath);
+
+  const db = readLocalDb();
+  const list = db.customTemplates || [];
+  const idx = list.findIndex((t) => t.id === templateId);
+  const prev = idx !== -1 ? list[idx] : undefined;
+  const next: CustomTemplateDTO = {
+    id: templateId,
+    name: cleanName,
+    prompt: cleanPrompt,
+    templateContent: cleanContent,
+    sourceFormat,
+    originalFileName: cleanFileName ?? prev?.originalFileName,
+    originalMimeType: cleanMimeType ?? prev?.originalMimeType,
+    hasStyledBinary,
+    createdAt: idx === -1 ? now : list[idx].createdAt,
+    updatedAt: now,
+  };
+  if (idx === -1) {
+    list.unshift(next);
+  } else {
+    list[idx] = next;
+  }
+  db.customTemplates = list;
+  writeLocalDb(db);
+  return next;
+}
+
+export async function deleteCustomTemplate(templateId: string): Promise<boolean> {
+  const safeId = String(templateId || '').trim();
+  if (!safeId) return false;
+  if (mongoConnected) {
+    const res = await CustomTemplateModel.deleteOne({ templateId: safeId });
+    return (res.deletedCount || 0) > 0;
+  }
+  const db = readLocalDb();
+  const prevLen = (db.customTemplates || []).length;
+  db.customTemplates = (db.customTemplates || []).filter((t) => t.id !== safeId);
+  if (db.customTemplates.length < prevLen) {
+    writeLocalDb(db);
+    try {
+      const binPath = resolveTemplateBinPath(safeId);
+      if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
+    } catch {
+      // ignore cleanup error
+    }
+    return true;
+  }
+  return false;
+}
+

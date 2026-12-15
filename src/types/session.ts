@@ -71,10 +71,24 @@ export interface VideoSummaryContent {
   keyTakeaways: string[];
 }
 
+export interface TemplateFilledField {
+  slotId: string;
+  label: string;
+  kind: 'paragraph' | 'cell' | 'formField';
+  value: string;
+  originalText?: string;
+}
+
 export interface CustomArtifactContent {
   preset: string;
   prompt: string;
   markdown: string;
+  templateId?: string;
+  sourceFormat?: TemplateSourceFormat;
+  originalFileName?: string;
+  hasStyledOutput?: boolean;
+  filledFields?: TemplateFilledField[];
+  tableAppends?: Record<string, string[][]>;
 }
 
 export interface GeneratedArtifactDTO {
@@ -115,9 +129,28 @@ export interface SessionDetailDTO {
 }
 
 export interface SystemCapabilities {
+  groqConfigured: boolean;
   openrouterConfigured: boolean;
   sttModel: string;
+  summaryModel: string;
+  complexModel: string;
   llmModel: string;
   ffmpegAvailable: boolean;
   mongoConnected: boolean;
 }
+
+export type TemplateSourceFormat = 'custom' | 'pdf' | 'docx' | 'xlsx' | 'txt';
+
+export interface CustomTemplateDTO {
+  id: string;
+  name: string;
+  prompt: string;
+  templateContent: string;
+  sourceFormat: TemplateSourceFormat;
+  originalFileName?: string;
+  originalMimeType?: string;
+  hasStyledBinary?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+

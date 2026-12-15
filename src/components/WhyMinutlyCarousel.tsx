@@ -120,6 +120,30 @@ const SLIDES: CarouselSlide[] = [
       'Inline text edits with automatic saving across transcript and notes',
     ],
   },
+  {
+    id: 'live-question-radar',
+    indexLabel: '05',
+    audience: 'For "Totally Focused" Students 😉',
+    title: 'Live Question Radar & Instant OpenAI Answers',
+    description:
+      'Zoned out during a 90-minute lecture and suddenly the professor calls your name? 😉 Blinking red Question Tracking flags every question live—click once for a fast OpenAI answer before anyone notices.',
+    ctaLabel: 'Save My GPA Now',
+    sourceType: 'live',
+    image: lectureNotesImg,
+    imageAlt:
+      'Monochrome photograph of a university student wearing headphones at a desk, silently rescued by live lecture notes',
+    highlights: [
+      { value: 'Red Alert', label: 'Live Question Radar' },
+      { value: '1 Click', label: 'Fast OpenAI Answer' },
+      { value: 'Mini Float', label: 'Stealth Class Mode' },
+    ],
+    previewTitle: 'Lecture Survival Kit 😉',
+    previewLines: [
+      'Toggle Track Questions to spotlight spoken questions with a blinking red border',
+      'Click any red Question card to auto-generate a crisp, bolded OpenAI reply',
+      'Pop out the Float Mini window over your class stream and look 100% locked in',
+    ],
+  },
 ];
 
 interface WhyMinutlyCarouselProps {

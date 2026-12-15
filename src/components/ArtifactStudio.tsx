@@ -1,27 +1,37 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
+  BookmarkCheck,
   Check,
   Clock,
   Download,
   FileCheck2,
+  FileSpreadsheet,
   FileText,
+  FileUp,
+  FolderPlus,
+  Loader2,
+  Pencil,
   Plus,
   Printer,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Upload,
   Video,
+  X,
 } from 'lucide-react';
 import type {
   ActionItem,
   ArtifactType,
   CustomArtifactContent,
+  CustomTemplateDTO,
   GeneratedArtifactDTO,
   MomArtifactContent,
   SelectedOutputs,
   SessionDTO,
   SystemCapabilities,
+  TemplateSourceFormat,
   TimelineEntry,
   TranscriptSegmentDTO,
   VideoChapter,
@@ -33,6 +43,8 @@ import {
   downloadTextFile,
   formatSeconds,
 } from '../utils/exportSession';
+
+const TEMPLATES_STORAGE_KEY = 'minutly_custom_templates_v1';
 
 interface ArtifactStudioProps {
   session: SessionDTO;
@@ -48,13 +60,20 @@ interface ArtifactStudioProps {
   onGenerate: (
     outputs: SelectedOutputs,
     customPreset: string,
-    customPrompt: string
+    customPrompt: string,
+    customTemplateContent?: string,
+    customTemplateName?: string
   ) => Promise<void>;
   onSaveArtifact: (
     type: ArtifactType,
     content: GeneratedArtifactDTO['content']
   ) => Promise<void>;
   onJumpToTimestamp: (seconds: number) => void;
+  onShowToast?: (payload: {
+    title: string;
+    description?: string;
+    variant?: 'success' | 'info';
+  }) => void;
 }
 
 const CUSTOM_PRESETS = [
@@ -95,6 +114,31 @@ const ARTIFACT_TABS: {
   { id: 'custom', label: 'Custom Notes', shortLabel: 'Custom', Icon: SlidersHorizontal },
 ];
 
+function readTemplatesFromLocalStorage(): CustomTemplateDTO[] {
+  try {
+    const raw = window.localStorage.getItem(TEMPLATES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item) =>
+        item &&
+        typeof item.id === 'string' &&
+        typeof item.name === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeTemplatesToLocalStorage(templates: CustomTemplateDTO[]): void {
+  try {
+    window.localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(templates));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   session,
   segments,
@@ -105,6 +149,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   onGenerate,
   onSaveArtifact,
   onJumpToTimestamp,
+  onShowToast,
 }) => {
   const [selectedOutputs, setSelectedOutputs] = useState<SelectedOutputs>(
     session.selectedOutputs
@@ -116,6 +161,26 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   const [activeTab, setActiveTab] = useState<ArtifactType>('mom');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
 
+  // Saved Custom Templates (synced across Presets, localStorage, and Database)
+  const [savedTemplates, setSavedTemplates] = useState<CustomTemplateDTO[]>(() =>
+    typeof window !== 'undefined' ? readTemplatesFromLocalStorage() : []
+  );
+  const [templatePanelOpen, setTemplatePanelOpen] = useState(false);
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
+  const [tplNameDraft, setTplNameDraft] = useState('');
+  const [tplPromptDraft, setTplPromptDraft] = useState('');
+  const [tplContentDraft, setTplContentDraft] = useState('');
+  const [tplFormatDraft, setTplFormatDraft] = useState<TemplateSourceFormat>('custom');
+  const [tplFileNameDraft, setTplFileNameDraft] = useState<string | undefined>(undefined);
+  const [tplMimeTypeDraft, setTplMimeTypeDraft] = useState<string | undefined>(undefined);
+  const [stagedTemplateKeyDraft, setStagedTemplateKeyDraft] = useState<string | undefined>(undefined);
+  const [isParsingTemplateFile, setIsParsingTemplateFile] = useState(false);
+  const [isSavingTemplate, setIsSavingTemplate] = useState(false);
+  const [downloadingFormat, setDownloadingFormat] = useState<'original' | 'pdf' | null>(null);
+  const [customEditorMode, setCustomEditorMode] = useState<'fields' | 'markdown'>('fields');
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const templateFileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Local editable drafts synced from artifacts
   const [momDraft, setMomDraft] = useState<MomArtifactContent | null>(null);
   const [timelineDraft, setTimelineDraft] = useState<TimelineEntry[] | null>(null);
@@ -123,6 +188,56 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   const [customDraft, setCustomDraft] = useState<CustomArtifactContent | null>(null);
 
   const debounceRef = useRef<number | null>(null);
+
+  // Hydrate & reconcile saved templates from DB + localStorage
+  useEffect(() => {
+    let cancelled = false;
+    const syncTemplates = async () => {
+      const localList = readTemplatesFromLocalStorage();
+      try {
+        const res = await fetch('/api/templates');
+        if (!res.ok) return;
+        const data = await res.json();
+        const dbList: CustomTemplateDTO[] = Array.isArray(data.templates)
+          ? data.templates
+          : [];
+
+        // Push any local-only templates to DB so localStorage & DB never drift
+        const dbIds = new Set(dbList.map((t) => t.id));
+        const localOnly = localList.filter((t) => !dbIds.has(t.id));
+        const pushed: CustomTemplateDTO[] = [];
+        for (const tpl of localOnly) {
+          try {
+            const pushRes = await fetch('/api/templates', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(tpl),
+            });
+            if (pushRes.ok) {
+              const savedData = await pushRes.json();
+              if (savedData.template) pushed.push(savedData.template);
+            }
+          } catch {
+            // ignore individual sync retry errors
+          }
+        }
+
+        const merged = [...pushed, ...dbList].sort(
+          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+        );
+        if (!cancelled) {
+          setSavedTemplates(merged);
+          writeTemplatesToLocalStorage(merged);
+        }
+      } catch {
+        // Offline or transient network issue: keep localStorage templates
+      }
+    };
+    syncTemplates();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     setSelectedOutputs(session.selectedOutputs);
@@ -146,6 +261,11 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
     }
   }, [session.id, artifacts]);
 
+  const activeSavedTemplate = useMemo(
+    () => savedTemplates.find((t) => t.id === customPreset) || null,
+    [savedTemplates, customPreset]
+  );
+
   const scheduleAutoSave = (
     type: ArtifactType,
     content: GeneratedArtifactDTO['content']
@@ -165,12 +285,277 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
     await onUpdateOutputsConfig({ selectedOutputs: next });
   };
 
+  const ensureCustomOutputEnabled = async () => {
+    if (!selectedOutputs.custom) {
+      const next = { ...selectedOutputs, custom: true };
+      setSelectedOutputs(next);
+      await onUpdateOutputsConfig({ selectedOutputs: next });
+    }
+  };
+
   const handlePresetChange = async (presetId: string) => {
+    const saved = savedTemplates.find((t) => t.id === presetId);
+    if (saved) {
+      setCustomPreset(saved.id);
+      setCustomPrompt(saved.prompt);
+      await onUpdateOutputsConfig({
+        customPreset: saved.id,
+        customPrompt: saved.prompt,
+      });
+      return;
+    }
+
     const found = CUSTOM_PRESETS.find((p) => p.id === presetId);
     const nextPrompt = found && found.prompt ? found.prompt : customPrompt;
     setCustomPreset(presetId);
     setCustomPrompt(nextPrompt);
     await onUpdateOutputsConfig({ customPreset: presetId, customPrompt: nextPrompt });
+  };
+
+  const openNewTemplateBuilder = async () => {
+    await ensureCustomOutputEnabled();
+    setTemplateError(null);
+    setEditingTemplateId(null);
+    setTplNameDraft('');
+    setTplPromptDraft(customPrompt || '');
+    setTplContentDraft(
+      '## Summary\n\n## Key Topics\n- \n\n## Decisions & Action Items\n| Owner | Task | Deadline |\n| --- | --- | --- |\n| | | |'
+    );
+    setTplFormatDraft('custom');
+    setTplFileNameDraft(undefined);
+    setTplMimeTypeDraft(undefined);
+    setStagedTemplateKeyDraft(undefined);
+    setTemplatePanelOpen(true);
+  };
+
+  const openEditTemplateBuilder = async (tpl: CustomTemplateDTO) => {
+    await ensureCustomOutputEnabled();
+    setTemplateError(null);
+    setEditingTemplateId(tpl.id);
+    setTplNameDraft(tpl.name);
+    setTplPromptDraft(tpl.prompt);
+    setTplContentDraft(tpl.templateContent);
+    setTplFormatDraft(tpl.sourceFormat);
+    setTplFileNameDraft(tpl.originalFileName);
+    setTplMimeTypeDraft(tpl.originalMimeType);
+    setStagedTemplateKeyDraft(undefined);
+    setTemplatePanelOpen(true);
+  };
+
+  const handleTemplateFileSelected = async (file: File | undefined) => {
+    if (!file) return;
+    await ensureCustomOutputEnabled();
+    setTemplateError(null);
+    setIsParsingTemplateFile(true);
+    setTemplatePanelOpen(true);
+
+    try {
+      const formData = new FormData();
+      formData.append('templateFile', file);
+
+      const res = await fetch('/api/templates/parse-file', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not parse uploaded template file.');
+      }
+
+      setEditingTemplateId(null);
+      setTplNameDraft(data.name || file.name.replace(/\.[^.]+$/, ''));
+      setTplPromptDraft(data.prompt || '');
+      setTplContentDraft(data.templateContent || data.rawExtractedText || '');
+      setTplFormatDraft(data.sourceFormat || 'txt');
+      setTplFileNameDraft(data.originalFileName || file.name);
+      setTplMimeTypeDraft(data.originalMimeType || file.type);
+      setStagedTemplateKeyDraft(data.stagedTemplateKey || undefined);
+      onShowToast?.({
+        title: data.hasStyledBinary
+          ? 'Styled template ready'
+          : 'Template file parsed',
+        description: data.hasStyledBinary
+          ? `Preserved colors & layout from ${file.name}. Save to fill & download as .${data.sourceFormat}.`
+          : `Extracted structure from ${file.name}. Review and save it to your presets.`,
+        variant: 'info',
+      });
+    } catch (err) {
+      setTemplateError((err as Error).message);
+    } finally {
+      setIsParsingTemplateFile(false);
+      if (templateFileInputRef.current) {
+        templateFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleSaveCustomTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = tplNameDraft.trim();
+    const cleanPrompt = tplPromptDraft.trim();
+    const cleanContent = tplContentDraft.trim();
+
+    if (!cleanName) {
+      setTemplateError('Please enter a name for this template preset.');
+      return;
+    }
+    if (!cleanPrompt && !cleanContent) {
+      setTemplateError('Provide synthesis instructions or template sections.');
+      return;
+    }
+
+    setTemplateError(null);
+    setIsSavingTemplate(true);
+    const now = new Date().toISOString();
+    const fallbackPrompt =
+      cleanPrompt ||
+      `Synthesize the transcript following the "${cleanName}" template structure accurately.`;
+
+    try {
+      const res = await fetch('/api/templates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: editingTemplateId || undefined,
+          name: cleanName,
+          prompt: fallbackPrompt,
+          templateContent: cleanContent,
+          sourceFormat: tplFormatDraft,
+          originalFileName: tplFileNameDraft,
+          originalMimeType: tplMimeTypeDraft,
+          stagedTemplateKey: stagedTemplateKeyDraft,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save template to database.');
+      }
+
+      const savedTpl: CustomTemplateDTO = data.template || {
+        id: editingTemplateId || `tpl-${crypto.randomUUID()}`,
+        name: cleanName,
+        prompt: fallbackPrompt,
+        templateContent: cleanContent,
+        sourceFormat: tplFormatDraft,
+        originalFileName: tplFileNameDraft,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const updatedList = [
+        savedTpl,
+        ...savedTemplates.filter((t) => t.id !== savedTpl.id),
+      ];
+      setSavedTemplates(updatedList);
+      writeTemplatesToLocalStorage(updatedList);
+
+      // Select it as the active preset immediately
+      const nextOutputs = { ...selectedOutputs, custom: true };
+      setSelectedOutputs(nextOutputs);
+      setCustomPreset(savedTpl.id);
+      setCustomPrompt(savedTpl.prompt);
+      await onUpdateOutputsConfig({
+        selectedOutputs: nextOutputs,
+        customPreset: savedTpl.id,
+        customPrompt: savedTpl.prompt,
+      });
+
+      setTemplatePanelOpen(false);
+      setEditingTemplateId(null);
+      setStagedTemplateKeyDraft(undefined);
+      onShowToast?.({
+        title: 'Template saved',
+        description: `"${savedTpl.name}" saved to Presets, Local Storage, and Database.`,
+        variant: 'success',
+      });
+    } catch (err) {
+      setTemplateError((err as Error).message);
+    } finally {
+      setIsSavingTemplate(false);
+    }
+  };
+
+  const handleDownloadStyledOutput = async (targetFormat: 'original' | 'pdf' = 'original') => {
+    if (!customDraft) return;
+    setDownloadingFormat(targetFormat);
+    try {
+      if (debounceRef.current) {
+        window.clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      await onSaveArtifact('custom', customDraft);
+
+      const query = targetFormat === 'pdf' ? '?format=pdf' : '';
+      const res = await fetch(`/api/sessions/${session.id}/artifacts/custom/download${query}`);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Could not generate styled template download.');
+      }
+
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const fileMatch = disposition.match(/filename="([^"]+)"/i);
+      const ext = targetFormat === 'pdf' ? 'pdf' : customDraft.sourceFormat || 'docx';
+      const fallbackSlug =
+        (customDraft.originalFileName || customDraft.preset || 'template')
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9._-]+/g, '-') || 'template';
+      const filename = fileMatch?.[1] || `${fallbackSlug}-filled.${ext}`;
+
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+
+      onShowToast?.({
+        title: targetFormat === 'pdf' ? 'PDF downloaded' : 'Styled document downloaded',
+        description:
+          targetFormat === 'pdf'
+            ? `Downloaded ${filename} rendered from your filled template.`
+            : `Downloaded ${filename} with original colors and formatting preserved.`,
+        variant: 'success',
+      });
+    } catch (err) {
+      onShowToast?.({
+        title: 'Download failed',
+        description: (err as Error).message,
+        variant: 'info',
+      });
+    } finally {
+      setDownloadingFormat(null);
+    }
+  };
+
+  const handleDeleteCustomTemplate = async (tpl: CustomTemplateDTO) => {
+    try {
+      await fetch(`/api/templates/${encodeURIComponent(tpl.id)}`, {
+        method: 'DELETE',
+      });
+    } catch {
+      // ignore network error; still remove locally
+    }
+    const updatedList = savedTemplates.filter((t) => t.id !== tpl.id);
+    setSavedTemplates(updatedList);
+    writeTemplatesToLocalStorage(updatedList);
+
+    if (customPreset === tpl.id) {
+      const fallback = CUSTOM_PRESETS[0];
+      setCustomPreset(fallback.id);
+      setCustomPrompt(fallback.prompt);
+      await onUpdateOutputsConfig({
+        customPreset: fallback.id,
+        customPrompt: fallback.prompt,
+      });
+    }
+    onShowToast?.({
+      title: 'Template removed',
+      description: `Removed "${tpl.name}" from Presets, Local Storage, and Database.`,
+      variant: 'info',
+    });
   };
 
   const handleExport = (format: 'md' | 'json' | 'txt') => {
@@ -217,7 +602,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
           </div>
 
           <div className="text-xs text-[#475569] font-mono">
-            {capabilities?.llmModel || 'openrouter/free'}
+            {capabilities?.llmModel || 'openai/gpt-oss-20b:free · openai/gpt-oss-120b'}
           </div>
         </div>
 
@@ -248,23 +633,222 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
           ))}
         </div>
 
+        {/* Custom Template Quick Actions (Always Accessible in Output Selection & AI Synthesis) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openNewTemplateBuilder}
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-[#E2E8F0] text-[#0F172A] rounded-full hover:bg-[#F8FAFC] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <FolderPlus className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              Create Custom Template
+            </button>
+
+            <input
+              ref={templateFileInputRef}
+              type="file"
+              accept=".pdf,.docx,.doc,.xlsx,.xlsm,.xls,.csv,.tsv,.txt,.md"
+              className="hidden"
+              onChange={(e) => handleTemplateFileSelected(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              disabled={isParsingTemplateFile}
+              onClick={() => templateFileInputRef.current?.click()}
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-[#E2E8F0] text-[#0F172A] rounded-full hover:bg-[#F8FAFC] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {isParsingTemplateFile ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
+              ) : (
+                <Upload className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              )}
+              {isParsingTemplateFile ? 'Parsing Template...' : 'Upload Template (PDF, Word, Excel, TXT)'}
+            </button>
+          </div>
+
+          {savedTemplates.length > 0 && (
+            <span className="text-[11px] text-[#475569] inline-flex items-center gap-1">
+              <BookmarkCheck className="w-3.5 h-3.5 text-[#16A34A]" />
+              {savedTemplates.length} saved {savedTemplates.length === 1 ? 'preset' : 'presets'} (Local & DB)
+            </span>
+          )}
+        </div>
+
+        {/* Create / Upload Custom Template Studio Drawer */}
+        {templatePanelOpen && (
+          <form
+            onSubmit={handleSaveCustomTemplate}
+            className="p-4 bg-[#F8FAFC] border border-[#CBD5E1] rounded-2xl space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FileUp className="w-4 h-4 text-[#1D4ED8]" />
+                <span className="text-xs font-semibold text-[#0F172A]">
+                  {editingTemplateId ? 'Edit Saved Template' : 'Create or Import Custom Template'}
+                </span>
+                {tplFormatDraft !== 'custom' && (
+                  <span className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded-full bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]">
+                    {tplFormatDraft}
+                  </span>
+                )}
+                {tplFileNameDraft && (
+                  <span className="text-[11px] text-[#64748B] truncate max-w-[180px]">
+                    {tplFileNameDraft}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setTemplatePanelOpen(false);
+                  setTemplateError(null);
+                }}
+                aria-label="Close template builder"
+                className="text-[#64748B] hover:text-[#0F172A] p-1 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {templateError && (
+              <div className="px-3 py-2 text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-xl">
+                {templateError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-[#475569]">
+                  Template Preset Name
+                </label>
+                <input
+                  type="text"
+                  value={tplNameDraft}
+                  onChange={(e) => setTplNameDraft(e.target.value)}
+                  placeholder="e.g., Weekly Client Status Report"
+                  className="w-full text-xs bg-white border border-[#E2E8F0] rounded-xl px-3 py-2 text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                />
+              </div>
+
+              <div className="space-y-1 flex flex-col justify-end">
+                <button
+                  type="button"
+                  disabled={isParsingTemplateFile}
+                  onClick={() => templateFileInputRef.current?.click()}
+                  className="w-full px-3 py-2 text-xs font-medium bg-white border border-dashed border-[#94A3B8] text-[#0F172A] rounded-xl hover:bg-[#EFF6FF] hover:border-[#1D4ED8] transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                  {isParsingTemplateFile
+                    ? 'Extracting PDF / Word / Excel / TXT...'
+                    : 'Import from PDF, DOCX, XLSX, CSV, or TXT'}
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-[#475569]">
+                AI Synthesis Instructions
+              </label>
+              <textarea
+                value={tplPromptDraft}
+                onChange={(e) => setTplPromptDraft(e.target.value)}
+                rows={2}
+                placeholder="Tell the AI how to summarize or extract fields from the transcript..."
+                className="w-full text-xs bg-white border border-[#E2E8F0] rounded-xl p-2.5 text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-[#475569]">
+                Template Sections / Columns Blueprint (Markdown or Field Outline)
+              </label>
+              <textarea
+                value={tplContentDraft}
+                onChange={(e) => setTplContentDraft(e.target.value)}
+                rows={5}
+                placeholder="Paste or edit headings, checklists, or Markdown table columns..."
+                className="w-full text-xs font-mono bg-white border border-[#E2E8F0] rounded-xl p-2.5 text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] text-[#64748B]">
+                Saves to Presets, Browser Local Storage, and Database
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTemplatePanelOpen(false)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-[#475569] hover:text-[#0F172A] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingTemplate || isParsingTemplateFile}
+                  className="px-4 py-1.5 text-xs font-medium bg-[#1D4ED8] text-white rounded-full hover:bg-[#1E40AF] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <BookmarkCheck className="w-3.5 h-3.5" />
+                  {isSavingTemplate ? 'Saving Template...' : 'Save Template to Preset & DB'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
         {/* Custom Notes Preset & Prompt */}
         {selectedOutputs.custom && (
-          <div className="p-3.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-2">
+          <div className="p-3.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-[#0F172A]">Custom Output Preset</span>
-              <select
-                value={customPreset}
-                onChange={(e) => handlePresetChange(e.target.value)}
-                className="text-xs bg-white border border-[#E2E8F0] rounded-full px-3 py-1 text-[#0F172A]"
-              >
-                {CUSTOM_PRESETS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={customPreset}
+                  onChange={(e) => handlePresetChange(e.target.value)}
+                  className="text-xs bg-white border border-[#E2E8F0] rounded-full px-3 py-1 text-[#0F172A] max-w-[240px]"
+                >
+                  {savedTemplates.length > 0 && (
+                    <optgroup label="Saved Custom Templates">
+                      {savedTemplates.map((tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.name} ({tpl.sourceFormat.toUpperCase()})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Built-in Presets">
+                    {CUSTOM_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+
+                {activeSavedTemplate && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => openEditTemplateBuilder(activeSavedTemplate)}
+                      title="Edit selected template"
+                      className="p-1.5 rounded-full bg-white border border-[#E2E8F0] text-[#475569] hover:text-[#0F172A] cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCustomTemplate(activeSavedTemplate)}
+                      title="Delete selected template"
+                      className="p-1.5 rounded-full bg-white border border-[#E2E8F0] text-[#94A3B8] hover:text-[#DC2626] cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
+
             <textarea
               value={customPrompt}
               onChange={(e) => setCustomPrompt(e.target.value)}
@@ -273,6 +857,24 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
               placeholder="Enter custom instructions for the AI synthesis..."
               className="w-full text-xs bg-white border border-[#E2E8F0] rounded-xl p-2.5 text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
             />
+
+            {activeSavedTemplate?.templateContent && (
+              <div className="bg-white border border-[#E2E8F0] rounded-xl p-2.5 space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-[#475569]">
+                  <span className="font-medium text-[#0F172A]">
+                    Active Template Blueprint ({activeSavedTemplate.sourceFormat.toUpperCase()})
+                  </span>
+                  {activeSavedTemplate.originalFileName && (
+                    <span className="truncate max-w-[200px] text-[#64748B]">
+                      {activeSavedTemplate.originalFileName}
+                    </span>
+                  )}
+                </div>
+                <pre className="text-[11px] font-mono text-[#475569] whitespace-pre-wrap max-h-24 overflow-y-auto leading-relaxed">
+                  {activeSavedTemplate.templateContent}
+                </pre>
+              </div>
+            )}
           </div>
         )}
 
@@ -291,7 +893,13 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
             type="button"
             disabled={isGenerating || segments.length === 0 || !anySelected}
             onClick={() =>
-              onGenerate(selectedOutputs, customPreset, customPrompt)
+              onGenerate(
+                selectedOutputs,
+                customPreset,
+                customPrompt,
+                activeSavedTemplate?.templateContent,
+                activeSavedTemplate?.name
+              )
             }
             className="px-5 py-2.5 text-xs font-medium bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
           >
@@ -329,6 +937,38 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto justify-end">
+          {customDraft?.hasStyledOutput && customDraft.sourceFormat && (
+            <>
+              <button
+                type="button"
+                disabled={downloadingFormat !== null}
+                onClick={() => handleDownloadStyledOutput('original')}
+                className="px-3.5 py-1.5 text-xs font-semibold bg-[#1D4ED8] text-white rounded-full hover:bg-[#1E40AF] disabled:opacity-60 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+              >
+                {downloadingFormat === 'original' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                {customDraft.sourceFormat.toUpperCase()}
+              </button>
+              {customDraft.sourceFormat !== 'pdf' && (
+                <button
+                  type="button"
+                  disabled={downloadingFormat !== null}
+                  onClick={() => handleDownloadStyledOutput('pdf')}
+                  className="px-3.5 py-1.5 text-xs font-semibold bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] disabled:opacity-60 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                >
+                  {downloadingFormat === 'pdf' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  Template PDF
+                </button>
+              )}
+            </>
+          )}
           <button
             type="button"
             onClick={() => handleExport('md')}
@@ -357,7 +997,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
             className="px-3 py-1.5 text-xs font-medium bg-white border border-[#E2E8F0] text-[#0F172A] rounded-full hover:bg-[#F1F5F9] whitespace-nowrap shrink-0 inline-flex items-center gap-1 cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
-            PDF
+            Print
           </button>
         </div>
       </div>
@@ -853,13 +1493,13 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
               </>
             )}
 
-            {/* Custom / Freeform Notes Editor */}
+            {/* Custom / Freeform Notes & Styled Template Editor */}
             {activeTab === 'custom' && (
               <>
                 {!customDraft ? (
                   <EmptyArtifactNotice
                     title="No Custom Notes generated yet"
-                    hint="Enable Custom Notes above, select a preset or custom prompt, and generate."
+                    hint="Enable Custom Notes above, select a preset or upload a styled Word/Excel/PDF template, and generate."
                     onCreateBlank={() => {
                       const blank: CustomArtifactContent = {
                         preset: customPreset,
@@ -870,13 +1510,211 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
                       scheduleAutoSave('custom', blank);
                     }}
                   />
+                ) : customDraft.hasStyledOutput &&
+                  customDraft.filledFields &&
+                  customDraft.filledFields.length > 0 ? (
+                  <div className="space-y-4">
+                    {/* Styled Original Document Banner + Download */}
+                    <div className="p-4 bg-[#EFF6FF] border border-[#BFDBFE] rounded-2xl flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-[#0F172A]">
+                            Filled Inside Original Template
+                          </span>
+                          <span className="px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full bg-white text-[#1D4ED8] border border-[#BFDBFE]">
+                            .{customDraft.sourceFormat || 'docx'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#475569] truncate">
+                          {customDraft.originalFileName || customDraft.preset} · Colors, fonts,
+                          borders, and layout preserved
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center gap-1 p-0.5 bg-white border border-[#BFDBFE] rounded-full">
+                          <button
+                            type="button"
+                            onClick={() => setCustomEditorMode('fields')}
+                            className={`px-2.5 py-1 text-[11px] font-medium rounded-full cursor-pointer ${
+                              customEditorMode === 'fields'
+                                ? 'bg-[#0F172A] text-white'
+                                : 'text-[#475569]'
+                            }`}
+                          >
+                            Template Fields
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCustomEditorMode('markdown')}
+                            className={`px-2.5 py-1 text-[11px] font-medium rounded-full cursor-pointer ${
+                              customEditorMode === 'markdown'
+                                ? 'bg-[#0F172A] text-white'
+                                : 'text-[#475569]'
+                            }`}
+                          >
+                            Summary View
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={downloadingFormat !== null}
+                          onClick={() => handleDownloadStyledOutput('original')}
+                          className="px-4 py-2 text-xs font-semibold bg-[#1D4ED8] text-white rounded-full hover:bg-[#1E40AF] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                        >
+                          {downloadingFormat === 'original' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          Download Filled .{(customDraft.sourceFormat || 'docx').toUpperCase()}
+                        </button>
+
+                        {customDraft.sourceFormat !== 'pdf' && (
+                          <button
+                            type="button"
+                            disabled={downloadingFormat !== null}
+                            onClick={() => handleDownloadStyledOutput('pdf')}
+                            className="px-4 py-2 text-xs font-semibold bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                          >
+                            {downloadingFormat === 'pdf' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5" />
+                            )}
+                            Download as PDF
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {customEditorMode === 'fields' ? (
+                      <div className="space-y-3">
+                        {customDraft.filledFields.map((field, idx) => (
+                          <div
+                            key={field.slotId}
+                            className="p-3 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-xs font-semibold text-[#0F172A]">
+                                {field.label}
+                              </label>
+                              <span className="text-[10px] font-mono text-[#64748B]">
+                                {field.slotId}
+                              </span>
+                            </div>
+                            <textarea
+                              value={field.value}
+                              rows={field.value.length > 140 || field.value.includes('\n') ? 3 : 2}
+                              onChange={(e) => {
+                                const updatedFields = [...(customDraft.filledFields || [])];
+                                updatedFields[idx] = { ...field, value: e.target.value };
+                                const next: CustomArtifactContent = {
+                                  ...customDraft,
+                                  filledFields: updatedFields,
+                                };
+                                setCustomDraft(next);
+                                scheduleAutoSave('custom', next);
+                              }}
+                              className="w-full text-xs leading-relaxed bg-white border border-[#E2E8F0] rounded-lg p-2.5 text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                            />
+                          </div>
+                        ))}
+
+                        {customDraft.tableAppends &&
+                          Object.entries(customDraft.tableAppends).map(([tableIdx, rows]) =>
+                            rows.length > 0 ? (
+                              <div
+                                key={tableIdx}
+                                className="p-3 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl space-y-2"
+                              >
+                                <div className="text-xs font-semibold text-[#0F172A]">
+                                  Additional Styled Rows · Table {Number(tableIdx) + 1}
+                                </div>
+                                <div className="space-y-2">
+                                  {rows.map((rowVals, rIdx) => (
+                                    <div key={rIdx} className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                      {rowVals.map((cellVal, cIdx) => (
+                                        <input
+                                          key={cIdx}
+                                          type="text"
+                                          value={cellVal}
+                                          onChange={(e) => {
+                                            const copyAppends = { ...(customDraft.tableAppends || {}) };
+                                            const tableRows = copyAppends[tableIdx].map((r) => [...r]);
+                                            tableRows[rIdx][cIdx] = e.target.value;
+                                            copyAppends[tableIdx] = tableRows;
+                                            const next: CustomArtifactContent = {
+                                              ...customDraft,
+                                              tableAppends: copyAppends,
+                                            };
+                                            setCustomDraft(next);
+                                            scheduleAutoSave('custom', next);
+                                          }}
+                                          className="text-xs bg-white border border-[#E2E8F0] rounded-lg px-2.5 py-1.5 text-[#0F172A]"
+                                        />
+                                      ))}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : null
+                          )}
+                      </div>
+                    ) : (
+                      <textarea
+                        value={customDraft.markdown}
+                        onChange={(e) => {
+                          const next = { ...customDraft, markdown: e.target.value };
+                          setCustomDraft(next);
+                          scheduleAutoSave('custom', next);
+                        }}
+                        rows={14}
+                        placeholder="Write or refine summary notes in Markdown..."
+                        className="w-full text-sm font-mono leading-relaxed bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg p-4 text-[#0F172A] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                      />
+                    )}
+                  </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between text-xs text-[#475569]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569]">
                       <span className="font-semibold text-[#0F172A]">
                         Editable Markdown Notes
                       </span>
-                      <span>Preset: {customDraft.preset}</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>Preset: {customDraft.preset}</span>
+                        {customDraft.hasStyledOutput && customDraft.sourceFormat && (
+                          <button
+                            type="button"
+                            disabled={downloadingFormat !== null}
+                            onClick={() => handleDownloadStyledOutput('original')}
+                            className="px-3 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded-full hover:bg-[#1E40AF] disabled:opacity-60 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {downloadingFormat === 'original' ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Download className="w-3 h-3" />
+                            )}
+                            Download .{customDraft.sourceFormat.toUpperCase()}
+                          </button>
+                        )}
+                        {customDraft.sourceFormat !== 'pdf' && (
+                          <button
+                            type="button"
+                            disabled={downloadingFormat !== null}
+                            onClick={() => handleDownloadStyledOutput('pdf')}
+                            className="px-3 py-1 text-xs font-medium bg-[#0F172A] text-white rounded-full hover:bg-[#1E293B] disabled:opacity-60 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {downloadingFormat === 'pdf' ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Download className="w-3 h-3" />
+                            )}
+                            Download as PDF
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <textarea
                       value={customDraft.markdown}

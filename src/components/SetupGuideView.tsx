@@ -29,7 +29,7 @@ const ARCHITECTURE_STAGES = [
     step: '03',
     title: 'Speech-to-Text Engine & Cue Parsing',
     summary:
-      'Normalized audio clips are sent to OpenRouter (/api/v1/audio/transcriptions using OPENROUTER_STT_MODEL) with automatic Gemini v1beta audio fallback when OpenRouter audio credits are unavailable. Imported subtitle or text files bypass STT via structured cue and speaker parsing.',
+      'Normalized audio clips are sent to Groq Whisper Large free tier (/openai/v1/audio/transcriptions using GROQ_STT_MODEL, defaulting whisper-large-v3-turbo) with automatic Gemini fallback when GROQ_API_KEY is unset. Imported subtitle or text files bypass STT via structured cue and speaker parsing.',
   },
   {
     step: '04',
@@ -41,7 +41,7 @@ const ARCHITECTURE_STAGES = [
     step: '05',
     title: 'Grounded AI Intelligence Synthesis',
     summary:
-      'With zero copy-pasting into external chat windows, the user selects Minutes of Meeting (MoM), Chronological Timeline, Video/Lecture Summary, or Custom Notes. OpenRouter (/api/v1/chat/completions) synthesizes grounded structured JSON outputs directly from the edited transcript.',
+      'With zero copy-pasting into external chat windows, the user selects Minutes of Meeting (MoM), Chronological Timeline, Video/Lecture Summary, or Custom Notes. Summarization routes to openai/gpt-oss-20b:free while complex extraction and deeper explanations run on openai/gpt-oss-120b.',
   },
   {
     step: '06',
@@ -62,10 +62,10 @@ const ARCHITECTURE_DIAGRAM = `┌───────────────�
 ┌────────────────────────────────────────────────────────────────────┐
 │              Node.js + Express + Socket.io Server (:3000)          │
 │  ┌──────────────────────┐  ┌────────────────────────────────────┐  │
-│  │ FFmpeg Audio Pipe    │  │ AI Transcription & Synthesis       │  │
-│  │ - 16kHz Mono WAV     │  │ - STT: OPENROUTER_STT_MODEL        │  │
-│  │ - SRT/VTT/TXT Parser │  │   (+ Gemini v1beta audio fallback) │  │
-│  │                      │  │ - Notes: OPENROUTER_MODEL          │  │
+│  │ FFmpeg Audio Pipe    │  │ Groq STT & Tiered GPT-OSS AI       │  │
+│  │ - 16kHz Mono WAV     │  │ - STT: Groq whisper-large-v3-turbo │  │
+│  │ - SRT/VTT/TXT Parser │  │ - Summary: openai/gpt-oss-20b:free │  │
+│  │                      │  │ - Complex: openai/gpt-oss-120b     │  │
 │  └──────────────────────┘  └────────────────────────────────────┘  │
 └───────────────────────────────────────┬────────────────────────────┘
                                         │ Mongoose ODM
@@ -120,8 +120,8 @@ export const SetupGuideView: React.FC<SetupGuideViewProps> = ({ capabilities }) 
           </h1>
           <p className="text-sm text-[#475569] leading-relaxed">
             Complete technical walkthrough of Minutly from live audio capture and FFmpeg
-            normalization through OpenRouter transcription, speaker mapping, AI synthesis, and
-            MongoDB persistence.
+            normalization through Groq Whisper Large transcription, speaker mapping, GPT-OSS
+            synthesis, and MongoDB persistence.
           </p>
         </div>
 
@@ -168,24 +168,31 @@ export const SetupGuideView: React.FC<SetupGuideViewProps> = ({ capabilities }) 
         <h2 className="text-sm font-semibold text-[#0F172A] mb-3.5">Runtime Configuration</h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
           <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
-            <div className="text-[#475569]">OpenRouter API</div>
-            <div className="font-semibold text-[#0F172A]">
+            <div className="text-[#475569]">Groq Whisper STT</div>
+            <div className="font-semibold font-mono text-[#0F172A] truncate">
+              {capabilities?.sttModel || 'whisper-large-v3-turbo'}
+            </div>
+            <div className="text-[11px] text-[#64748B]">
+              {capabilities?.groqConfigured ? 'GROQ_API_KEY ready' : 'GROQ_API_KEY not set'}
+            </div>
+          </div>
+          <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
+            <div className="text-[#475569]">Summarization Model</div>
+            <div className="font-semibold font-mono text-[#0F172A] truncate">
+              {capabilities?.summaryModel || 'openai/gpt-oss-20b:free'}
+            </div>
+            <div className="text-[11px] text-[#64748B]">
               {capabilities?.openrouterConfigured
-                ? 'Configured'
+                ? 'OpenRouter ready'
                 : 'OPENROUTER_API_KEY not set'}
             </div>
           </div>
           <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
-            <div className="text-[#475569]">OpenRouter STT Model</div>
+            <div className="text-[#475569]">Complex Tasks Model</div>
             <div className="font-semibold font-mono text-[#0F172A] truncate">
-              {capabilities?.sttModel || 'fish-audio/transcribe-2-pro:free'}
+              {capabilities?.complexModel || 'openai/gpt-oss-120b'}
             </div>
-          </div>
-          <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
-            <div className="text-[#475569]">OpenRouter Synthesis Model</div>
-            <div className="font-semibold font-mono text-[#0F172A] truncate">
-              {capabilities?.llmModel || 'openrouter/free'}
-            </div>
+            <div className="text-[11px] text-[#64748B]">MoM · Timeline · Custom · Explain</div>
           </div>
           <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
             <div className="text-[#475569]">Database & Media</div>
@@ -208,7 +215,7 @@ export const SetupGuideView: React.FC<SetupGuideViewProps> = ({ capabilities }) 
         <h2 className="text-sm font-semibold text-[#0F172A]">Local Environment Setup</h2>
         <pre className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl p-4 text-xs font-mono overflow-x-auto text-[#0F172A]">
 {`cp .env.example .env
-# Set OPENROUTER_API_KEY, GEMINI_API_KEY, and MONGODB_URI in .env
+# Set GROQ_API_KEY, OPENROUTER_API_KEY, and MONGODB_URI in .env
 npm install
 npm run dev`}
         </pre>

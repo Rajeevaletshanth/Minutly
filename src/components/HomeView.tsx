@@ -67,9 +67,9 @@ const OUTPUT_PREVIEWS: OutputPreviewTab[] = [
     Icon: BookOpen,
     sourceType: 'upload',
     ctaLabel: 'Summarize Lecture',
-    headline: 'Short revision notes from long class and video recordings',
+    headline: 'Short revision notes & emergency cold-call rescues 😉',
     description:
-      'Condenses recorded lectures, webinars, and briefings into a structured overview, chapter breakdowns, and clear key takeaways built for quick review.',
+      'Condenses long lectures into crisp study sheets and clickable chapters—plus live Question Tracking flags professor questions in red so OpenAI can rescue a daydreaming student in one click.',
   },
   {
     id: 'timeline',

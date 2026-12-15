@@ -163,6 +163,14 @@ const TESTIMONIALS: TestimonialItem[] = [
   },
   {
     quote:
+      'Not gonna lie, I completely zoned out in the back row during an 8 a.m. lecture and suddenly heard my prof say my name. 😉 Thank goodness Minutly’s live question tracker was running—clicked the flagged question, skimmed the quick answer before unmuting, and actually got a "great point" from the prof.',
+    name: 'Jordan Kim',
+    initials: 'JK',
+    role: 'B.S. Computer Engineering (Professional Daydreamer)',
+    organization: 'Georgia Tech',
+  },
+  {
+    quote:
       'Ninety-minute systems lectures used to pile up before exams. Dropping recordings into Minutly gives me clean short notes and clickable timestamps that jump straight back to complex proofs.',
     name: 'Devon Patel',
     initials: 'DP',

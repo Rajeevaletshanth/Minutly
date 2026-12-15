@@ -9,28 +9,41 @@ import { createServer as createViteServer } from 'vite';
 import { v4 as uuidv4 } from 'uuid';
 import {
   clearSessionSegments,
+  consumeStagedTemplateBinary,
   createSession,
+  deleteCustomTemplate,
   deleteSession,
   deleteSingleSegment,
+  getCustomTemplate,
+  getCustomTemplateBinary,
   getSessionDetail,
   initDatabase,
   isMongoConnected,
+  listCustomTemplates,
   listSessions,
   replaceSessionSegments,
   saveArtifact,
+  stageUploadedTemplateBinary,
   subscribeNewsletter,
   updateSession,
   updateSingleSegment,
+  upsertCustomTemplate,
   upsertSegment,
 } from './server/services/store.ts';
 import {
-  createLiveOpenRouterSession,
+  answerHeardAudioQuestion,
+  answerTranscriptQuestion,
+  buildTemplateFromExtractedText,
+  createLiveSttSession,
+  explainHeardAnswerMore,
   generateArtifactContent,
-  getOpenRouterLlmModel,
-  getOpenRouterSttModel,
+  getComplexLlmModel,
+  getGroqSttModel,
+  getSummaryLlmModel,
+  isGroqConfigured,
   isOpenRouterConfigured,
-  transcribeUploadedMediaWithOpenRouter,
-  type LiveOpenRouterSession,
+  transcribeUploadedMediaWithGroq,
+  type LiveSttSession,
 } from './server/services/openrouter.ts';
 import {
   checkFfmpegAvailable,
@@ -38,7 +51,24 @@ import {
   parseManualTranscript,
   safeUnlink,
 } from './server/services/mediaProcessor.ts';
-import type { ArtifactType, SystemCapabilities } from './src/types/session.ts';
+import {
+  isSupportedTemplateFile,
+  parseTemplateDocumentFile,
+} from './server/services/templateParser.ts';
+import {
+  extractStyledTemplateSlots,
+  fillExcelXlsxBuffer,
+  fillPdfBuffer,
+  fillWordDocxBuffer,
+  renderFilledDocxToPdfBuffer,
+  renderFilledXlsxToPdfBuffer,
+  renderMarkdownToPdfBuffer,
+} from './server/services/styledTemplateEngine.ts';
+import type {
+  ArtifactType,
+  CustomArtifactContent,
+  SystemCapabilities,
+} from './src/types/session.ts';
 
 const PORT = 3000;
 
@@ -59,13 +89,23 @@ async function startServer() {
     limits: { fileSize: 250 * 1024 * 1024 },
   });
 
+  const templateUpload = multer({
+    dest: getTempUploadDir(),
+    limits: { fileSize: 20 * 1024 * 1024 },
+  });
+
   // Capabilities & Health
   app.get('/api/capabilities', async (_req, res) => {
     const ffmpegAvailable = await checkFfmpegAvailable();
+    const summaryModel = getSummaryLlmModel();
+    const complexModel = getComplexLlmModel();
     const payload: SystemCapabilities = {
+      groqConfigured: isGroqConfigured(),
       openrouterConfigured: isOpenRouterConfigured(),
-      sttModel: getOpenRouterSttModel(),
-      llmModel: getOpenRouterLlmModel(),
+      sttModel: getGroqSttModel(),
+      summaryModel,
+      complexModel,
+      llmModel: `${summaryModel} · ${complexModel}`,
       ffmpegAvailable,
       mongoConnected: isMongoConnected(),
     };
@@ -297,7 +337,7 @@ async function startServer() {
     }
   });
 
-  // Media file upload & OpenRouter STT transcription (MP4, MKV, MOV, WEBM, MP3, WAV, M4A)
+  // Media file upload & Groq Whisper Large STT transcription (MP4, MKV, MOV, WEBM, MP3, WAV, M4A)
   app.post('/api/sessions/:id/upload', upload.single('media'), async (req, res) => {
     const file = req.file;
     if (!file) {
@@ -329,7 +369,7 @@ async function startServer() {
         },
       });
 
-      const { engine, segments } = await transcribeUploadedMediaWithOpenRouter(
+      const { engine, segments } = await transcribeUploadedMediaWithGroq(
         file.path,
         file.originalname,
         file.mimetype,
@@ -381,6 +421,8 @@ async function startServer() {
         outputs = detail.session.selectedOutputs,
         customPrompt = detail.session.customPrompt,
         customPreset = detail.session.customPreset,
+        customTemplateContent,
+        customTemplateName,
       } = req.body || {};
 
       await updateSession(req.params.id, {
@@ -398,6 +440,52 @@ async function startServer() {
         return res.status(400).json({ error: 'Select at least one output artifact to generate.' });
       }
 
+      // Resolve saved custom template (and styled binary slots if docx/xlsx/pdf) from DB
+      let resolvedTemplateContent =
+        typeof customTemplateContent === 'string' ? customTemplateContent : '';
+      let resolvedTemplateName =
+        typeof customTemplateName === 'string' ? customTemplateName : '';
+      let styledTemplatePayload:
+        | {
+            templateId: string;
+            sourceFormat: 'custom' | 'pdf' | 'docx' | 'xlsx' | 'txt';
+            originalFileName?: string;
+            extracted: Awaited<ReturnType<typeof extractStyledTemplateSlots>>;
+          }
+        | undefined;
+
+      if (outputs?.custom && customPreset) {
+        const savedTpl = await getCustomTemplate(String(customPreset));
+        if (savedTpl) {
+          resolvedTemplateContent = resolvedTemplateContent || savedTpl.templateContent;
+          resolvedTemplateName = resolvedTemplateName || savedTpl.name;
+        }
+        const tplBin = await getCustomTemplateBinary(String(customPreset));
+        if (
+          tplBin &&
+          (tplBin.template.sourceFormat === 'docx' ||
+            tplBin.template.sourceFormat === 'xlsx' ||
+            tplBin.template.sourceFormat === 'pdf')
+        ) {
+          try {
+            const extracted = await extractStyledTemplateSlots(
+              tplBin.buffer,
+              tplBin.template.sourceFormat
+            );
+            if (extracted.slots.length > 0 || tplBin.template.sourceFormat === 'pdf') {
+              styledTemplatePayload = {
+                templateId: tplBin.template.id,
+                sourceFormat: tplBin.template.sourceFormat,
+                originalFileName: tplBin.template.originalFileName,
+                extracted,
+              };
+            }
+          } catch {
+            // Fall back cleanly to text template synthesis if binary slot scan fails
+          }
+        }
+      }
+
       const results: Record<string, unknown> = {};
       for (const artType of requestedTypes) {
         const content = await generateArtifactContent(
@@ -405,7 +493,10 @@ async function startServer() {
           detail.segments,
           artType,
           customPrompt,
-          customPreset
+          customPreset,
+          resolvedTemplateContent,
+          resolvedTemplateName,
+          artType === 'custom' ? styledTemplatePayload : undefined
         );
         const saved = await saveArtifact(req.params.id, artType, 'openrouter', content);
         results[artType] = saved;
@@ -439,6 +530,307 @@ async function startServer() {
     }
   });
 
+  // Download filled styled Word (.docx), Excel (.xlsx), or PDF (.pdf), plus always-available ?format=pdf conversion
+  app.get('/api/sessions/:id/artifacts/custom/download', async (req, res) => {
+    try {
+      const detail = await getSessionDetail(req.params.id);
+      if (!detail) return res.status(404).json({ error: 'Session not found' });
+
+      const customArtifact = detail.artifacts.custom;
+      if (!customArtifact) {
+        return res.status(404).json({ error: 'No generated Custom Notes artifact found for this session.' });
+      }
+      const content = customArtifact.content as CustomArtifactContent;
+      const requestedFormat =
+        typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : '';
+      const wantsPdf = requestedFormat === 'pdf';
+
+      const templateId = content.templateId || detail.session.customPreset || '';
+      const tplBin = templateId ? await getCustomTemplateBinary(templateId) : null;
+
+      if (!tplBin) {
+        if (wantsPdf) {
+          const slug =
+            (content.preset || detail.session.title || 'custom-notes')
+              .replace(/[^a-zA-Z0-9._-]+/g, '-')
+              .slice(0, 60) || 'custom-notes';
+          const pdfBuffer = await renderMarkdownToPdfBuffer(
+            content.preset || detail.session.title || 'Custom Notes',
+            content.markdown || ''
+          );
+          res.setHeader('Content-Type', 'application/pdf');
+          res.setHeader('Content-Disposition', `attachment; filename="${slug}-notes.pdf"`);
+          return res.send(pdfBuffer);
+        }
+        return res.status(404).json({
+          error: 'No styled original Word, Excel, or PDF binary is attached to this template.',
+        });
+      }
+
+      const format = tplBin.template.sourceFormat;
+      const baseSlug =
+        (tplBin.template.originalFileName || tplBin.template.name || 'template')
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9._-]+/g, '-')
+          .slice(0, 60) || 'template';
+
+      let outBuffer: Buffer;
+      let contentType = 'application/octet-stream';
+      let ext = 'bin';
+
+      if (format === 'docx') {
+        const filledDocx = await fillWordDocxBuffer(
+          tplBin.buffer,
+          content.filledFields || [],
+          content.tableAppends
+        );
+        if (wantsPdf) {
+          outBuffer = await renderFilledDocxToPdfBuffer(
+            filledDocx,
+            tplBin.template.name || detail.session.title
+          );
+          contentType = 'application/pdf';
+          ext = 'pdf';
+        } else {
+          outBuffer = filledDocx;
+          contentType =
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+          ext = 'docx';
+        }
+      } else if (format === 'xlsx') {
+        const filledXlsx = await fillExcelXlsxBuffer(tplBin.buffer, content.filledFields || []);
+        if (wantsPdf) {
+          outBuffer = await renderFilledXlsxToPdfBuffer(
+            filledXlsx,
+            tplBin.template.name || detail.session.title
+          );
+          contentType = 'application/pdf';
+          ext = 'pdf';
+        } else {
+          outBuffer = filledXlsx;
+          contentType =
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+          ext = 'xlsx';
+        }
+      } else if (format === 'pdf') {
+        outBuffer = await fillPdfBuffer(
+          tplBin.buffer,
+          content.filledFields || [],
+          tplBin.template.name,
+          content.markdown || ''
+        );
+        contentType = 'application/pdf';
+        ext = 'pdf';
+      } else if (wantsPdf) {
+        outBuffer = await renderMarkdownToPdfBuffer(
+          tplBin.template.name || detail.session.title || 'Custom Notes',
+          content.markdown || ''
+        );
+        contentType = 'application/pdf';
+        ext = 'pdf';
+      } else {
+        outBuffer = Buffer.from(content.markdown || '', 'utf-8');
+        contentType = 'text/plain; charset=utf-8';
+        ext = 'txt';
+      }
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${baseSlug}-filled.${ext}"`
+      );
+      return res.send(outBuffer);
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Custom Synthesis Templates CRUD & File Upload Parser (PDF, Word, Excel, TXT)
+  app.get('/api/templates', async (_req, res) => {
+    try {
+      const templates = await listCustomTemplates();
+      return res.json({
+        templates,
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/templates', async (req, res) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+      const templateContent =
+        typeof req.body?.templateContent === 'string' ? req.body.templateContent.trim() : '';
+      const id = typeof req.body?.id === 'string' ? req.body.id.trim() : undefined;
+      const sourceFormat =
+        typeof req.body?.sourceFormat === 'string' ? req.body.sourceFormat.trim() : 'custom';
+      const originalFileName =
+        typeof req.body?.originalFileName === 'string'
+          ? req.body.originalFileName.trim()
+          : undefined;
+      const originalMimeType =
+        typeof req.body?.originalMimeType === 'string'
+          ? req.body.originalMimeType.trim()
+          : undefined;
+      const stagedTemplateKey =
+        typeof req.body?.stagedTemplateKey === 'string'
+          ? req.body.stagedTemplateKey.trim()
+          : '';
+
+      if (!name) {
+        return res.status(400).json({ error: 'Template name is required.' });
+      }
+      if (!prompt && !templateContent) {
+        return res
+          .status(400)
+          .json({ error: 'Provide synthesis instructions or template structure content.' });
+      }
+
+      const binaryBuffer = stagedTemplateKey
+        ? consumeStagedTemplateBinary(stagedTemplateKey)
+        : null;
+
+      const template = await upsertCustomTemplate({
+        id,
+        name,
+        prompt: prompt || `Follow the "${name}" template structure using the transcript.`,
+        templateContent,
+        sourceFormat: sourceFormat as any,
+        originalFileName,
+        originalMimeType,
+        binaryBuffer,
+      });
+      return res.status(201).json({
+        template,
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/templates/parse-file', templateUpload.single('templateFile'), async (req, res) => {
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({ error: 'No template file uploaded.' });
+    }
+
+    try {
+      if (!isSupportedTemplateFile(file.originalname)) {
+        return res.status(400).json({
+          error:
+            'Unsupported file type. Upload a PDF (.pdf), Word (.docx/.doc), Excel (.xlsx/.xls/.csv), or Text (.txt/.md) file.',
+        });
+      }
+
+      const parsedDoc = await parseTemplateDocumentFile(file.path, file.originalname);
+      const structured = await buildTemplateFromExtractedText(
+        parsedDoc.extractedText,
+        parsedDoc.suggestedName,
+        parsedDoc.sourceFormat
+      );
+
+      // Stage original styled binary (Word/Excel/PDF) so saving persists colors, fonts, & layout
+      let stagedTemplateKey: string | undefined;
+      if (
+        parsedDoc.sourceFormat === 'docx' ||
+        parsedDoc.sourceFormat === 'xlsx' ||
+        parsedDoc.sourceFormat === 'pdf'
+      ) {
+        const rawBytes = fs.readFileSync(file.path);
+        stagedTemplateKey = stageUploadedTemplateBinary(rawBytes);
+      }
+
+      return res.json({
+        name: structured.name,
+        prompt: structured.prompt,
+        templateContent: structured.templateContent,
+        rawExtractedText: parsedDoc.extractedText,
+        sourceFormat: parsedDoc.sourceFormat,
+        originalFileName: file.originalname,
+        originalMimeType: file.mimetype,
+        stagedTemplateKey,
+        hasStyledBinary: Boolean(stagedTemplateKey),
+      });
+    } catch (err) {
+      return res.status(400).json({ error: (err as Error).message });
+    } finally {
+      safeUnlink(file.path);
+    }
+  });
+
+  app.delete('/api/templates/:id', async (req, res) => {
+    try {
+      const deleted = await deleteCustomTemplate(req.params.id);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Template not found.' });
+      }
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Floating Quick-Listen: capture short audio clip -> fast 1-3 line answer + on-demand Explain More
+  app.post('/api/quick-listen/answer', upload.single('audio'), async (req, res) => {
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({ error: 'No audio recording received.' });
+    }
+
+    try {
+      const result = await answerHeardAudioQuestion(
+        file.path,
+        file.originalname || 'quick-listen.webm',
+        file.mimetype || 'audio/webm'
+      );
+
+      if (!result.questionText) {
+        return res.status(400).json({
+          error: 'No clear speech was detected in that clip. Try listening again.',
+        });
+      }
+
+      return res.json(result);
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    } finally {
+      safeUnlink(file.path);
+    }
+  });
+
+  app.post('/api/quick-listen/explain', async (req, res) => {
+    try {
+      const questionText = String(req.body?.questionText || '').trim();
+      const answerMarkdown = String(req.body?.answerMarkdown || '').trim();
+      if (!questionText || !answerMarkdown) {
+        return res.status(400).json({ error: 'Question and initial answer are required.' });
+      }
+      const result = await explainHeardAnswerMore(questionText, answerMarkdown);
+      return res.json(result);
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/transcripts/answer-question', async (req, res) => {
+    try {
+      const questionText = String(req.body?.questionText || '').trim();
+      const contextText = String(req.body?.contextText || '').trim();
+      const sessionTitle = String(req.body?.sessionTitle || '').trim();
+      if (!questionText) {
+        return res.status(400).json({ error: 'Question text is required.' });
+      }
+      const result = await answerTranscriptQuestion(questionText, contextText, sessionTitle);
+      return res.json(result);
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   // Serve Mongoose schemas for local MERN setup reference
   app.get('/api/schemas', (_req, res) => {
     try {
@@ -460,8 +852,8 @@ async function startServer() {
     }
   });
 
-  // Socket.io Real-Time Audio Streaming -> OpenRouter STT
-  const activeLiveSessions = new Map<string, LiveOpenRouterSession>();
+  // Socket.io Real-Time Audio Streaming -> Groq Whisper Large STT
+  const activeLiveSessions = new Map<string, LiveSttSession>();
 
   io.on('connection', (socket) => {
     let joinedSessionId: string | null = null;
@@ -482,7 +874,7 @@ async function startServer() {
         await updateSession(sessionId, { sourceType: 'live', status: 'capturing' });
         io.to(sessionId).emit('capture:status', { status: 'capturing' });
 
-        const liveSession = createLiveOpenRouterSession(
+        const liveSession = createLiveSttSession(
           sessionId,
           async (segment) => {
             await upsertSegment(segment);
@@ -494,6 +886,9 @@ async function startServer() {
           async (engine) => {
             await updateSession(sessionId, { transcriptionEngine: engine });
             io.to(sessionId).emit('capture:engine', { engine });
+          },
+          () => {
+            io.to(sessionId).emit('capture:chunk_done', { sessionId });
           }
         );
 
@@ -505,18 +900,32 @@ async function startServer() {
 
     socket.on(
       'audio:chunk',
-      ({ chunk, mimeType }: { sessionId: string; chunk: ArrayBuffer; mimeType: string }) => {
+      ({
+        chunk,
+        mimeType,
+        startOffsetSec,
+        overlapSec,
+      }: {
+        sessionId: string;
+        chunk: ArrayBuffer;
+        mimeType: string;
+        startOffsetSec?: number;
+        overlapSec?: number;
+      }) => {
         const liveSession = activeLiveSessions.get(socket.id);
         if (!liveSession || !chunk) return;
-        liveSession.sendChunk(Buffer.from(chunk), mimeType || 'audio/webm');
+        liveSession.sendChunk(Buffer.from(chunk), mimeType || 'audio/wav', {
+          startOffsetSec,
+          overlapSec,
+        });
       }
     );
 
     socket.on('capture:stop', async ({ sessionId }: { sessionId: string }) => {
       const liveSession = activeLiveSessions.get(socket.id);
       if (liveSession) {
-        liveSession.close();
         activeLiveSessions.delete(socket.id);
+        await liveSession.close();
       }
       if (sessionId) {
         await updateSession(sessionId, { status: 'ready' });
@@ -524,11 +933,11 @@ async function startServer() {
       }
     });
 
-    socket.on('disconnect', () => {
+    socket.on('disconnect', async () => {
       const liveSession = activeLiveSessions.get(socket.id);
       if (liveSession) {
-        liveSession.close();
         activeLiveSessions.delete(socket.id);
+        await liveSession.close();
       }
     });
   });
