@@ -41,10 +41,9 @@ import {
   getGroqSttModel,
   getSummaryLlmModel,
   isGroqConfigured,
-  isOpenRouterConfigured,
   transcribeUploadedMediaWithGroq,
   type LiveSttSession,
-} from './server/services/openrouter.ts';
+} from './server/services/groqAi.ts';
 import {
   checkFfmpegAvailable,
   getTempUploadDir,
@@ -101,7 +100,6 @@ async function startServer() {
     const complexModel = getComplexLlmModel();
     const payload: SystemCapabilities = {
       groqConfigured: isGroqConfigured(),
-      openrouterConfigured: isOpenRouterConfigured(),
       sttModel: getGroqSttModel(),
       summaryModel,
       complexModel,
@@ -427,7 +425,7 @@ async function startServer() {
 
       await updateSession(req.params.id, {
         selectedOutputs: outputs,
-        provider: 'openrouter',
+        provider: 'groq',
         customPrompt,
         customPreset,
       });
@@ -498,7 +496,7 @@ async function startServer() {
           resolvedTemplateName,
           artType === 'custom' ? styledTemplatePayload : undefined
         );
-        const saved = await saveArtifact(req.params.id, artType, 'openrouter', content);
+        const saved = await saveArtifact(req.params.id, artType, 'groq', content);
         results[artType] = saved;
       }
 
@@ -521,7 +519,7 @@ async function startServer() {
       const saved = await saveArtifact(
         req.params.id,
         artType,
-        'openrouter',
+        'groq',
         req.body.content
       );
       return res.json({ artifact: saved });

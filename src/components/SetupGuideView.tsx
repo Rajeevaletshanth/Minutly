@@ -29,7 +29,7 @@ const ARCHITECTURE_STAGES = [
     step: '03',
     title: 'Speech-to-Text Engine & Cue Parsing',
     summary:
-      'Normalized audio clips are sent to Groq Whisper Large free tier (/openai/v1/audio/transcriptions using GROQ_STT_MODEL, defaulting whisper-large-v3-turbo) with automatic Gemini fallback when GROQ_API_KEY is unset. Imported subtitle or text files bypass STT via structured cue and speaker parsing.',
+      'Normalized audio clips are transcribed via Groq Whisper Large (/openai/v1/audio/transcriptions using GROQ_STT_MODEL, defaulting to whisper-large-v3-turbo). Imported subtitle or text files bypass STT via structured cue and speaker parsing.',
   },
   {
     step: '04',
@@ -41,30 +41,30 @@ const ARCHITECTURE_STAGES = [
     step: '05',
     title: 'Grounded AI Intelligence Synthesis',
     summary:
-      'With zero copy-pasting into external chat windows, the user selects Minutes of Meeting (MoM), Chronological Timeline, Video/Lecture Summary, or Custom Notes. Summarization routes to openai/gpt-oss-20b:free while complex extraction and deeper explanations run on openai/gpt-oss-120b.',
+      'With zero copy-pasting into external chat windows, the user selects Minutes of Meeting (MoM), Chronological Timeline, Video/Lecture Summary, or Custom Notes. Summarization routes to openai/gpt-oss-20b while complex extraction and deeper explanations run on openai/gpt-oss-120b via Groq.',
   },
   {
     step: '06',
     title: 'Dual Persistence & Multi-Format Export',
     summary:
-      'Sessions, transcript segments, and edited artifacts auto-save to MongoDB via Mongoose ODM (with automatic local JSON store fallback when offline). Final notes export cleanly as Markdown, TXT, JSON, or print-ready PDF.',
+      'Sessions, transcript segments, and edited artifacts auto-save to MongoDB via Mongoose ODM (with automatic local JSON store fallback when offline). Final notes export cleanly as styled Word/Excel/PDF, Markdown, TXT, or JSON.',
   },
 ];
 
 const ARCHITECTURE_DIAGRAM = `┌────────────────────────────────────────────────────────────────────┐
 │                    React + Vite Studio Client                      │
-│  getDisplayMedia / Mic ──▶ MediaRecorder ──▶ Socket.io Client      │
+│  getDisplayMedia / Mic ──▶ PCM WAV Chunks ──▶ Socket.io Client     │
 │  Media Upload (MP4/MKV/MP3/WAV) ──▶ REST /api/sessions/:id/upload  │
-│  Manual Transcript / Inline Editor ──▶ Auto-Save & PDF/MD Export   │
+│  Template Fill & Inline Editor ──▶ Styled DOCX/XLSX/PDF Export     │
 └───────────────────────────┬───────────────────────────┬────────────┘
                             │ Socket.io (:3000)         │ REST /api/*
                             ▼                           ▼
 ┌────────────────────────────────────────────────────────────────────┐
 │              Node.js + Express + Socket.io Server (:3000)          │
 │  ┌──────────────────────┐  ┌────────────────────────────────────┐  │
-│  │ FFmpeg Audio Pipe    │  │ Groq STT & Tiered GPT-OSS AI       │  │
-│  │ - 16kHz Mono WAV     │  │ - STT: Groq whisper-large-v3-turbo │  │
-│  │ - SRT/VTT/TXT Parser │  │ - Summary: openai/gpt-oss-20b:free │  │
+│  │ FFmpeg Audio Pipe    │  │ Groq AI Pipeline                   │  │
+│  │ - 16kHz Mono WAV     │  │ - STT: whisper-large-v3-turbo      │  │
+│  │ - SRT/VTT/TXT Parser │  │ - Summary: openai/gpt-oss-20b      │  │
 │  │                      │  │ - Complex: openai/gpt-oss-120b     │  │
 │  └──────────────────────┘  └────────────────────────────────────┘  │
 └───────────────────────────────────────┬────────────────────────────┘
@@ -72,7 +72,7 @@ const ARCHITECTURE_DIAGRAM = `┌───────────────�
                                         ▼
                        ┌────────────────────────────────┐
                        │ MongoDB (Session, Segment,     │
-                       │ GeneratedArtifact) or Local    │
+                       │ Artifact, Template) or Local   │
                        │ JSON Store Fallback            │
                        └────────────────────────────────┘`;
 
@@ -179,12 +179,10 @@ export const SetupGuideView: React.FC<SetupGuideViewProps> = ({ capabilities }) 
           <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
             <div className="text-[#475569]">Summarization Model</div>
             <div className="font-semibold font-mono text-[#0F172A] truncate">
-              {capabilities?.summaryModel || 'openai/gpt-oss-20b:free'}
+              {capabilities?.summaryModel || 'openai/gpt-oss-20b'}
             </div>
             <div className="text-[11px] text-[#64748B]">
-              {capabilities?.openrouterConfigured
-                ? 'OpenRouter ready'
-                : 'OPENROUTER_API_KEY not set'}
+              {capabilities?.groqConfigured ? 'Groq ready' : 'GROQ_API_KEY not set'}
             </div>
           </div>
           <div className="p-4 bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl space-y-1">
@@ -215,7 +213,7 @@ export const SetupGuideView: React.FC<SetupGuideViewProps> = ({ capabilities }) 
         <h2 className="text-sm font-semibold text-[#0F172A]">Local Environment Setup</h2>
         <pre className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-2xl p-4 text-xs font-mono overflow-x-auto text-[#0F172A]">
 {`cp .env.example .env
-# Set GROQ_API_KEY, OPENROUTER_API_KEY, and MONGODB_URI in .env
+# Set GROQ_API_KEY and optional MONGODB_URI in .env
 npm install
 npm run dev`}
         </pre>

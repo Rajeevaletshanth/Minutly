@@ -602,7 +602,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
           </div>
 
           <div className="text-xs text-[#475569] font-mono">
-            {capabilities?.llmModel || 'openai/gpt-oss-20b:free · openai/gpt-oss-120b'}
+            {capabilities?.llmModel || 'openai/gpt-oss-20b · openai/gpt-oss-120b'}
           </div>
         </div>
 

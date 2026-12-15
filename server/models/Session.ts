@@ -13,7 +13,7 @@ export interface ISessionDocument extends Document {
     videoSummary: boolean;
     custom: boolean;
   };
-  provider: 'openrouter';
+  provider: 'groq';
   customPrompt?: string;
   customPreset?: string;
   mediaMeta?: {
@@ -53,8 +53,7 @@ const SessionSchema = new Schema<ISessionDocument>(
     },
     provider: {
       type: String,
-      enum: ['openrouter'],
-      default: 'openrouter',
+      default: 'groq',
     },
     customPrompt: { type: String, default: '' },
     customPreset: { type: String, default: 'executive-brief' },

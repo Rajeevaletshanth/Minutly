@@ -4,7 +4,7 @@ export interface IGeneratedArtifactDocument extends Document {
   artifactId: string;
   sessionId: string;
   type: 'mom' | 'timeline' | 'videoSummary' | 'custom';
-  providerUsed: 'openrouter';
+  providerUsed: 'groq';
   content: Schema.Types.Mixed;
   createdAt: Date;
   updatedAt: Date;
@@ -21,8 +21,7 @@ const GeneratedArtifactSchema = new Schema<IGeneratedArtifactDocument>(
     },
     providerUsed: {
       type: String,
-      enum: ['openrouter'],
-      default: 'openrouter',
+      default: 'groq',
     },
     content: { type: Schema.Types.Mixed, required: true },
   },

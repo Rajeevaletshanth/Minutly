@@ -84,14 +84,7 @@ function writeLocalDb(db: LocalDatabase): void {
 }
 
 export async function initDatabase(): Promise<boolean> {
-  let uri = process.env.MONGODB_URI?.trim() || '';
-  const user = process.env.MONGODB_USERNAME?.trim();
-  const pass = process.env.MONGODB_PASSWORD?.trim();
-  if (uri && user && pass && uri.includes('<username>') && uri.includes('<password>')) {
-    uri = uri
-      .replace('<username>', encodeURIComponent(user))
-      .replace('<password>', encodeURIComponent(pass));
-  }
+  const uri = process.env.MONGODB_URI?.trim() || '';
   if (!uri || uri.includes('<username>') || uri.includes('<cluster-host>')) {
     mongoConnected = false;
     readLocalDb();
@@ -138,7 +131,7 @@ function docToSessionDTO(doc: any): SessionDTO {
       videoSummary: false,
       custom: false,
     },
-    provider: doc.provider || 'openrouter',
+    provider: 'groq',
     customPrompt: doc.customPrompt || '',
     customPreset: doc.customPreset || 'executive-brief',
     mediaMeta: doc.mediaMeta,
@@ -174,7 +167,7 @@ export async function getSessionDetail(sessionId: string): Promise<SessionDetail
         id: art.artifactId,
         sessionId: art.sessionId,
         type: art.type as ArtifactType,
-        providerUsed: art.providerUsed as LlmProvider,
+        providerUsed: 'groq',
         content: art.content as any,
         updatedAt: new Date(art.updatedAt).toISOString(),
       };
@@ -226,7 +219,7 @@ export async function createSession(
       videoSummary: false,
       custom: false,
     },
-    provider: input.provider || 'openrouter',
+    provider: 'groq',
     customPrompt: input.customPrompt || '',
     customPreset: input.customPreset || 'executive-brief',
     mediaMeta: input.mediaMeta,

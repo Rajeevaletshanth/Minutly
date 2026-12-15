@@ -1,4 +1,3 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
@@ -24,111 +23,12 @@ import type { ExtractedStyledTemplate } from './styledTemplateEngine.ts';
 
 const GROQ_STT_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
 type LlmTaskTier = 'summary' | 'complex';
-
-function getGeminiFallbackClient(apiVersion: 'v1' | 'v1beta' = 'v1'): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-async function transcribeWithGeminiFallback(
-  audioBase64: string,
-  audioFormat: string,
-  sessionId: string,
-  timeOffsetSec = 0,
-  contextPrompt?: string
-): Promise<{ segments: TranscriptSegmentDTO[]; modelUsed: string }> {
-  const ai = getGeminiFallbackClient('v1beta');
-  if (!ai) {
-    throw new Error(
-      'GROQ_API_KEY is not configured for Whisper Large STT, and no GEMINI_API_KEY fallback is configured.'
-    );
-  }
-  const mimeType = audioFormat === 'wav' ? 'audio/wav' : `audio/${audioFormat}`;
-  const contextHint = contextPrompt
-    ? ` Previous transcript context (do not repeat): "${contextPrompt.slice(-180)}".`
-    : '';
-  const promptText =
-    `Transcribe EVERY spoken word in this audio verbatim without skipping short phrases or quiet speech.${contextHint} Format each utterance on its own line like "[00:05] SPEAKER_00: ...". Use SPEAKER_00, SPEAKER_01, etc. when speakers change. Return strictly "NO_SPEECH" only if there is zero audible speech.`;
-
-  const callModel = async (model: string) =>
-    ai.models.generateContent({
-      model,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType,
-              data: audioBase64,
-            },
-          },
-          { text: promptText },
-        ],
-      },
-    });
-
-  let modelUsed = 'gemini-3.5-transcribe';
-  let response;
-  try {
-    response = await callModel('gemini-3.5-transcribe');
-  } catch (err: any) {
-    const status = err?.status || err?.code;
-    const msg = String(err?.message || '');
-    if (status === 429 || status === 404 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-      modelUsed = 'gemini-4-hydrogen';
-      response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            { inlineData: { mimeType, data: audioBase64 } },
-            { text: promptText },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
-    } else {
-      throw err;
-    }
-  }
-
-  const text = (response.text || '').trim();
-  if (!text || /^(\[?no[_\s]?speech\]?\.?)$/i.test(text)) {
-    return { segments: [], modelUsed };
-  }
-
-  const { segments } = parseManualTranscript(text, sessionId, 'txt');
-  return {
-    segments: segments.map((seg, idx) => ({
-      ...seg,
-      start: Number((seg.start + timeOffsetSec).toFixed(2)),
-      end: Number((seg.end + timeOffsetSec).toFixed(2)),
-      orderIndex: idx,
-    })),
-    modelUsed,
-  };
-}
 
 export function isGroqConfigured(): boolean {
   const key = process.env.GROQ_API_KEY?.trim();
   return Boolean(key && key !== 'MY_GROQ_API_KEY');
-}
-
-export function isOpenRouterConfigured(): boolean {
-  const key = process.env.OPENROUTER_API_KEY?.trim();
-  return Boolean(key && key !== 'MY_OPENROUTER_API_KEY');
 }
 
 export function getGroqSttModel(): string {
@@ -136,34 +36,19 @@ export function getGroqSttModel(): string {
 }
 
 export function getSummaryLlmModel(): string {
-  return process.env.OPENROUTER_SUMMARY_MODEL?.trim() || 'openai/gpt-oss-20b:free';
+  return (process.env.GROQ_SUMMARY_MODEL?.trim() || 'openai/gpt-oss-20b').replace(/:free$/i, '');
 }
 
 export function getComplexLlmModel(): string {
-  return process.env.OPENROUTER_COMPLEX_MODEL?.trim() || 'openai/gpt-oss-120b';
+  return (process.env.GROQ_COMPLEX_MODEL?.trim() || 'openai/gpt-oss-120b').replace(/:free$/i, '');
 }
 
 function getGroqApiKey(): string {
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GROQ_API_KEY') {
-    throw new Error('GROQ_API_KEY is not configured. Add it to your server environment variables.');
+    throw new Error('GROQ_API_KEY is not configured. Add it to your environment variables.');
   }
   return apiKey;
-}
-
-function getOpenRouterHeaders(): Record<string, string> {
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_OPENROUTER_API_KEY') {
-    throw new Error(
-      'OPENROUTER_API_KEY is not configured. Add it to your server environment variables.'
-    );
-  }
-  return {
-    Authorization: `Bearer ${apiKey}`,
-    'Content-Type': 'application/json',
-    'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
-    'X-OpenRouter-Title': 'Minutly',
-  };
 }
 
 function inferInputAudioFormat(filename: string, mimeType?: string): string {
@@ -228,21 +113,6 @@ export async function transcribeAudioBufferWithGroq(
   timeOffsetSec = 0,
   options?: { promptHint?: string; assignSequentialSpeakers?: boolean }
 ): Promise<{ segments: TranscriptSegmentDTO[]; engineUsed: string; hadExplicitSpeakers: boolean }> {
-  if (!isGroqConfigured()) {
-    const { segments, modelUsed } = await transcribeWithGeminiFallback(
-      audioBuffer.toString('base64'),
-      audioFormat,
-      sessionId,
-      timeOffsetSec,
-      options?.promptHint
-    );
-    return {
-      segments,
-      engineUsed: `${modelUsed} (fallback)`,
-      hadExplicitSpeakers: true,
-    };
-  }
-
   let activeModel = getGroqSttModel();
   const groqKey = getGroqApiKey();
 
@@ -254,7 +124,7 @@ export async function transcribeAudioBufferWithGroq(
     options?.promptHint
   );
 
-  // On 429 rate-limit, retry briefly or rotate to sibling Groq Whisper Large model
+  // Brief retry or sibling Whisper Large rotation on rate limit
   if (res.status === 429) {
     const retryAfterSec = Number(res.headers.get('retry-after') || '0');
     if (retryAfterSec > 0 && retryAfterSec <= 3) {
@@ -282,21 +152,6 @@ export async function transcribeAudioBufferWithGroq(
         res = siblingRes;
       }
     }
-  }
-
-  if ((res.status === 401 || res.status === 402 || res.status === 429) && getGeminiFallbackClient('v1beta')) {
-    const { segments, modelUsed } = await transcribeWithGeminiFallback(
-      audioBuffer.toString('base64'),
-      audioFormat,
-      sessionId,
-      timeOffsetSec,
-      options?.promptHint
-    );
-    return {
-      segments,
-      engineUsed: `${modelUsed} (fallback after Groq ${res.status})`,
-      hadExplicitSpeakers: true,
-    };
   }
 
   if (!res.ok) {
@@ -439,9 +294,7 @@ export function createLiveSttSession(
   onEngineResolved: (engine: string) => void | Promise<void>,
   onChunkProcessed?: () => void
 ): LiveSttSession {
-  let lastEngine = isGroqConfigured()
-    ? `groq (${getGroqSttModel()})`
-    : 'gemini-3.5-transcribe (fallback)';
+  let lastEngine = `groq (${getGroqSttModel()})`;
   void onEngineResolved(lastEngine);
   let fallbackElapsedSec = 0;
   let orderCounter = 0;
@@ -466,7 +319,8 @@ export function createLiveSttSession(
 
       chain = chain
         .then(async () => {
-          const isDirectWav = mimeType.includes('wav') && chunk.subarray(0, 4).toString('ascii') === 'RIFF';
+          const isDirectWav =
+            mimeType.includes('wav') && chunk.subarray(0, 4).toString('ascii') === 'RIFF';
           const tmpId = uuidv4();
           const rawPath = path.join(getTempUploadDir(), `live_${tmpId}.webm`);
           const wavPath = path.join(getTempUploadDir(), `live_${tmpId}.wav`);
@@ -506,13 +360,11 @@ export function createLiveSttSession(
               let text = seg.text.trim();
               if (!text) continue;
 
-              // Deduplicate boundary overlap only on the first segment of an overlapped chunk
               if (idx === 0 && overlapSec > 0 && lastEmittedText) {
                 text = stripOverlappingPrefix(lastEmittedText, text);
                 if (!text) continue;
               }
 
-              // Coherent turn-based speaker assignment when engine has no built-in diarization
               let speakerId = seg.speakerId;
               if (!hadExplicitSpeakers) {
                 const gapSincePrev = seg.start - lastSegmentEndSec;
@@ -554,35 +406,6 @@ function getTierModel(tier: LlmTaskTier): string {
   return tier === 'summary' ? getSummaryLlmModel() : getComplexLlmModel();
 }
 
-async function callGeminiTextFallback(
-  systemPrompt: string,
-  userPrompt: string,
-  expectJson: boolean,
-  tier: LlmTaskTier
-): Promise<{ text: string; engine: string }> {
-  const ai = getGeminiFallbackClient('v1beta');
-  if (!ai) {
-    throw new Error(
-      'Neither OPENROUTER_API_KEY, GROQ_API_KEY, nor GEMINI_API_KEY is configured in server environment variables.'
-    );
-  }
-  const resp = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: userPrompt,
-    config: {
-      systemInstruction: systemPrompt,
-      thinkingConfig: {
-        thinkingLevel: tier === 'summary' ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
-      },
-      ...(expectJson ? { responseMimeType: 'application/json' } : {}),
-    },
-  });
-  return {
-    text: (resp.text || '').trim(),
-    engine: 'gemini-4-hydrogen (fallback)',
-  };
-}
-
 async function callGroqChat(
   model: string,
   systemPrompt: string,
@@ -618,100 +441,27 @@ async function callTieredChat(
   userPrompt: string,
   expectJson: boolean
 ): Promise<{ text: string; engine: string }> {
-  const primaryModel = getTierModel(tier);
+  const model = getTierModel(tier);
+  let res = await callGroqChat(model, systemPrompt, userPrompt, expectJson);
 
-  if (isOpenRouterConfigured()) {
-    const makeOpenRouterRequest = async (modelId: string, withJsonFormat: boolean) => {
-      const body: Record<string, unknown> = {
-        model: modelId,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      };
-      if (withJsonFormat) {
-        body.response_format = { type: 'json_object' };
-      }
-      return fetch(OPENROUTER_CHAT_URL, {
-        method: 'POST',
-        headers: getOpenRouterHeaders(),
-        body: JSON.stringify(body),
-      });
-    };
-
-    let activeModel = primaryModel;
-    let res = await makeOpenRouterRequest(activeModel, expectJson);
-
-    if (res.status === 400 && expectJson) {
-      res = await makeOpenRouterRequest(activeModel, false);
-    }
-
-    // If a :free slug on OpenRouter is temporarily unavailable or rate-limited, try the standard model slug on OpenRouter if paid credits exist
-    if ((res.status === 404 || res.status === 429) && activeModel.endsWith(':free')) {
-      const standardSlug = activeModel.replace(/:free$/i, '');
-      const retryRes = await makeOpenRouterRequest(standardSlug, expectJson);
-      if (retryRes.ok) {
-        activeModel = standardSlug;
-        res = retryRes;
-      }
-    }
-
-    if (res.ok) {
-      const data = (await res.json()) as any;
-      const content = (data.choices?.[0]?.message?.content || '').trim();
-      if (content) {
-        return { text: content, engine: `openrouter (${activeModel})` };
-      }
-    }
-
-    // If OpenRouter has insufficient balance/rate-limit/auth failure, cascade to Groq GPT-OSS (when configured) or Gemini fallback
-    if (res.status === 401 || res.status === 402 || res.status === 404 || res.status === 429) {
-      if (isGroqConfigured()) {
-        const groqRes = await callGroqChat(primaryModel, systemPrompt, userPrompt, expectJson);
-        if (groqRes.ok) {
-          const groqData = (await groqRes.json()) as any;
-          const groqContent = (groqData.choices?.[0]?.message?.content || '').trim();
-          if (groqContent) {
-            return {
-              text: groqContent,
-              engine: `groq (${primaryModel.replace(/:free$/i, '')})`,
-            };
-          }
-        }
-      }
-      if (getGeminiFallbackClient('v1beta')) {
-        return callGeminiTextFallback(systemPrompt, userPrompt, expectJson, tier);
-      }
-    }
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`OpenRouter API error (${res.status}): ${errText}`);
-    }
+  if (res.status === 400 && expectJson) {
+    res = await callGroqChat(model, systemPrompt, userPrompt, false);
   }
 
-  if (isGroqConfigured()) {
-    let groqRes = await callGroqChat(primaryModel, systemPrompt, userPrompt, expectJson);
-    if (groqRes.status === 400 && expectJson) {
-      groqRes = await callGroqChat(primaryModel, systemPrompt, userPrompt, false);
-    }
-    if (groqRes.ok) {
-      const groqData = (await groqRes.json()) as any;
-      const content = (groqData.choices?.[0]?.message?.content || '').trim();
-      if (content) {
-        return {
-          text: content,
-          engine: `groq (${primaryModel.replace(/:free$/i, '')})`,
-        };
-      }
-    } else if (!getGeminiFallbackClient('v1beta')) {
-      const errText = await groqRes.text();
-      throw new Error(`Groq API error (${groqRes.status}): ${errText}`);
-    }
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Groq AI error (${res.status}): ${errText}`);
   }
 
-  return callGeminiTextFallback(systemPrompt, userPrompt, expectJson, tier);
+  const data = (await res.json()) as any;
+  const content = (data.choices?.[0]?.message?.content || '').trim();
+  if (!content) {
+    throw new Error(`Groq AI (${model}) returned an empty response.`);
+  }
+  return {
+    text: content,
+    engine: `groq (${model})`,
+  };
 }
 
 function extractJsonBlock(raw: string): any {
@@ -821,7 +571,7 @@ ${transcriptText}`;
     };
   }
 
-  // AI Summarization task: Video / Lecture Summary -> openai/gpt-oss-20b:free
+  // Summarization task: Video / Lecture Summary -> openai/gpt-oss-20b
   if (type === 'videoSummary') {
     const systemPrompt =
       'You summarize recorded videos, lectures, and media briefings into a clear structured overview, chapter breakdown with timestamps, and key takeaways grounded in the transcript.';
@@ -976,43 +726,7 @@ export async function answerHeardAudioQuestion(
   try {
     const audioBytes = fs.readFileSync(targetPath);
 
-    // Single-pass multimodal fast path only when neither Groq nor OpenRouter is configured
-    const geminiAi = getGeminiFallbackClient('v1beta');
-    if (geminiAi && !isGroqConfigured() && !isOpenRouterConfigured()) {
-      const mimeType = audioFormat === 'wav' ? 'audio/wav' : `audio/${audioFormat}`;
-      const response = await geminiAi.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            { inlineData: { mimeType, data: audioBytes.toString('base64') } },
-            {
-              text: 'Listen carefully to the spoken question or topic in this audio. Transcribe what was heard in "questionText", and write a crisp, presentable chat answer in "answerMarkdown" strictly 1 to 3 short sentences long, highlighting the most important keywords in **bold**. If no speech is audible, return empty strings for both fields.',
-            },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              questionText: { type: Type.STRING },
-              answerMarkdown: { type: Type.STRING },
-            },
-            required: ['questionText', 'answerMarkdown'],
-          },
-        },
-      });
-
-      const parsed = extractJsonBlock(response.text || '{}');
-      return {
-        questionText: String(parsed.questionText || '').trim(),
-        answerMarkdown: String(parsed.answerMarkdown || '').trim(),
-        engine: 'gemini-4-hydrogen',
-      };
-    }
-
-    // Groq Whisper Large STT -> Fast 1-3 line summary/reply via openai/gpt-oss-20b:free
+    // Groq Whisper Large STT -> Fast 1-3 line reply via openai/gpt-oss-20b
     const { segments, engineUsed } = await transcribeAudioBufferWithGroq(
       audioBytes,
       audioFormat,
@@ -1129,4 +843,3 @@ Return ONLY valid JSON with keys:
     };
   }
 }
-

@@ -2,7 +2,7 @@ export type InputSourceType = 'live' | 'upload' | 'manual';
 
 export type SessionStatus = 'idle' | 'capturing' | 'transcribing' | 'ready' | 'error';
 
-export type LlmProvider = 'openrouter';
+export type LlmProvider = 'groq';
 
 export type ArtifactType = 'mom' | 'timeline' | 'videoSummary' | 'custom';
 
@@ -130,7 +130,6 @@ export interface SessionDetailDTO {
 
 export interface SystemCapabilities {
   groqConfigured: boolean;
-  openrouterConfigured: boolean;
   sttModel: string;
   summaryModel: string;
   complexModel: string;

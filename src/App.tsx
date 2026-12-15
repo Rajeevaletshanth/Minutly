@@ -315,7 +315,7 @@ export default function App() {
         body: JSON.stringify({
           title: `${sourceLabel} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
           sourceType,
-          provider: 'openrouter',
+          provider: 'groq',
         }),
       });
       const data = await res.json();
