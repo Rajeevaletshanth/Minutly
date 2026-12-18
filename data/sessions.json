@@ -6,5 +6,29 @@
   "customTemplates": [],
   "users": [],
   "authSessions": [],
-  "groqUsage": []
+  "groqUsage": [
+    {
+      "role": "summary",
+      "label": "Normal / Summary Model",
+      "modelId": "openai/gpt-oss-20b",
+      "requestsCount": 3,
+      "successCount": 3,
+      "errorCount": 0,
+      "rateLimitCount": 0,
+      "promptTokens": 1049,
+      "completionTokens": 588,
+      "totalTokens": 1637,
+      "audioSeconds": 0,
+      "audioBytes": 0,
+      "rateLimit": {
+        "limitRequests": 100,
+        "remainingRequests": 98,
+        "resetRequests": "28m48s",
+        "limitTokens": 8000,
+        "remainingTokens": 7477,
+        "resetTokens": "3.922s"
+      },
+      "lastUsedAt": "2026-12-18T09:24:58.084Z"
+    }
+  ]
 }

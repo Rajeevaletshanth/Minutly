@@ -511,7 +511,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       } else {
         const tplId = customDraft.templateId || customPreset || session.customPreset || '';
         const matchingTpl = savedTemplates.find((t) => t.id === tplId);
-        res = await fetch('/api/guest/artifacts/custom/download', {
+        res = await fetch(`${getDirectBackendUrl()}/api/guest/artifacts/custom/download`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
