@@ -1,16 +1,19 @@
 import fs from 'fs';
 import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
-import type {
-  ArtifactType,
-  CustomArtifactContent,
-  MomArtifactContent,
-  SessionDTO,
-  TemplateFilledField,
-  TemplateSourceFormat,
-  TimelineEntry,
-  TranscriptSegmentDTO,
-  VideoSummaryContent,
+import {
+  // DEFAULT_HF_SPACE_URL,
+  type ArtifactType,
+  type CustomArtifactContent,
+  type GroqRateLimitWindow,
+  type MomArtifactContent,
+  type SessionDTO,
+  type SttEngineId,
+  type TemplateFilledField,
+  type TemplateSourceFormat,
+  type TimelineEntry,
+  type TranscriptSegmentDTO,
+  type VideoSummaryContent,
 } from '../../src/types/session.ts';
 import {
   extractAudioWithFfmpeg,
@@ -19,12 +22,33 @@ import {
   parseManualTranscript,
   safeUnlink,
 } from './mediaProcessor.ts';
+import { recordGroqModelUsage } from './store.ts';
 import type { ExtractedStyledTemplate } from './styledTemplateEngine.ts';
 
 const GROQ_STT_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
 type LlmTaskTier = 'summary' | 'complex';
+
+function parseHeaderNumber(val: string | null): number | undefined {
+  if (!val) return undefined;
+  const parsed = Number(val);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseGroqRateLimitHeaders(headers: Headers): GroqRateLimitWindow {
+  return {
+    limitRequests: parseHeaderNumber(headers.get('x-ratelimit-limit-requests')),
+    remainingRequests: parseHeaderNumber(headers.get('x-ratelimit-remaining-requests')),
+    resetRequests: headers.get('x-ratelimit-reset-requests') || undefined,
+    limitTokens: parseHeaderNumber(headers.get('x-ratelimit-limit-tokens')),
+    remainingTokens: parseHeaderNumber(headers.get('x-ratelimit-remaining-tokens')),
+    resetTokens: headers.get('x-ratelimit-reset-tokens') || undefined,
+    limitAudioSeconds: parseHeaderNumber(headers.get('x-ratelimit-limit-audio-seconds')),
+    remainingAudioSeconds: parseHeaderNumber(headers.get('x-ratelimit-remaining-audio-seconds')),
+    resetAudioSeconds: headers.get('x-ratelimit-reset-audio-seconds') || undefined,
+  };
+}
 
 export function isGroqConfigured(): boolean {
   const key = process.env.GROQ_API_KEY?.trim();
@@ -34,6 +58,334 @@ export function isGroqConfigured(): boolean {
 export function getGroqSttModel(): string {
   return process.env.GROQ_STT_MODEL?.trim() || 'whisper-large-v3-turbo';
 }
+
+/*
+// Disabled: Hugging Face Space live STT configuration & normalization
+export function getDefaultHfSpaceUrl(): string {
+  const raw = process.env.HF_STT_SPACE_URL?.trim();
+  if (!raw) return DEFAULT_HF_SPACE_URL;
+  try {
+    return normalizeHfSpaceUrl(raw);
+  } catch {
+    return DEFAULT_HF_SPACE_URL;
+  }
+}
+
+export function isHfTokenConfigured(): boolean {
+  return Boolean(process.env.HF_TOKEN?.trim());
+}
+*/
+
+export function normalizeSttEngine(_raw?: unknown): SttEngineId {
+  // Disabled Hugging Face Space selection — always use Groq Whisper Large v3 Turbo:
+  // if (
+  //   _raw === 'hf-faster-whisper-turbo' ||
+  //   _raw === 'hf-faster-whisper-small' ||
+  //   _raw === 'hf-faster-whisper-base'
+  // ) {
+  //   return _raw;
+  // }
+  return 'groq-whisper';
+}
+
+/*
+// Disabled: Hugging Face Space SSRF helpers & Gradio health probe (commented out cleanly)
+function isDisallowedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.startsWith('[') ||
+    host === '0.0.0.0'
+  ) {
+    return true;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+export function normalizeHfSpaceUrl(rawUrl?: unknown): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return process.env.HF_STT_SPACE_URL?.trim()
+      ? normalizeHfSpaceUrl(process.env.HF_STT_SPACE_URL.trim())
+      : DEFAULT_HF_SPACE_URL;
+  }
+
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    const slugMatch = candidate.match(/^([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)\/?$/);
+    if (slugMatch) {
+      const owner = slugMatch[1].toLowerCase().replace(/[^a-z0-9-]/g, '-');
+      const space = slugMatch[2].toLowerCase().replace(/[^a-z0-9-]/g, '-');
+      candidate = `https://${owner}-${space}.hf.space`;
+    } else {
+      candidate = `https://${candidate}`;
+    }
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Invalid Hugging Face Space URL.');
+  }
+
+  if (
+    (parsed.hostname === 'huggingface.co' || parsed.hostname === 'www.huggingface.co') &&
+    parsed.pathname.startsWith('/spaces/')
+  ) {
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 3) {
+      const owner = parts[1].toLowerCase().replace(/[^a-z0-9-]/g, '-');
+      const space = parts[2].toLowerCase().replace(/[^a-z0-9-]/g, '-');
+      parsed = new URL(`https://${owner}-${space}.hf.space`);
+    }
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Hugging Face Space URL must use HTTPS.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Hugging Face Space URL cannot contain embedded credentials.');
+  }
+  if (isDisallowedHostname(parsed.hostname)) {
+    throw new Error('Invalid Hugging Face Space host.');
+  }
+
+  const envAllowedHost = (() => {
+    const envRaw = process.env.HF_STT_SPACE_URL?.trim();
+    if (!envRaw) return '';
+    try {
+      return new URL(envRaw).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  })();
+
+  const host = parsed.hostname.toLowerCase();
+  const isHfSubdomain = /^[a-z0-9-]+\.hf\.space$/.test(host);
+  if (!isHfSubdomain && (!envAllowedHost || host !== envAllowedHost)) {
+    throw new Error(
+      'Space URL must be a valid *.hf.space host (for example https://alexy1511-minutly-live-stt.hf.space).'
+    );
+  }
+
+  return `https://${host}`;
+}
+
+function getHfRequestHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const token = process.env.HF_TOKEN?.trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers['X-HF-Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function extractHfRepoSlugFromUrl(rawUrl?: string, spaceUrl?: string): string | null {
+  const raw = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  const slugMatch = raw.match(/^([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._-]+)\/?$/);
+  if (slugMatch) {
+    return `${slugMatch[1]}/${slugMatch[2]}`;
+  }
+  if (raw.includes('huggingface.co/spaces/')) {
+    try {
+      const u = new URL(raw);
+      const parts = u.pathname.split('/').filter(Boolean);
+      if (parts.length >= 3 && parts[0] === 'spaces') {
+        return `${parts[1]}/${parts[2]}`;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const host = (() => {
+    try {
+      return spaceUrl ? new URL(spaceUrl).hostname.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  })();
+  if (host === 'alexy1511-minutly-live-stt.hf.space') {
+    return 'Alexy1511/minutly-live-stt';
+  }
+  if (host.endsWith('.hf.space')) {
+    const sub = host.slice(0, -'.hf.space'.length);
+    const dash = sub.indexOf('-');
+    if (dash > 0 && dash < sub.length - 1) {
+      return `${sub.slice(0, dash)}/${sub.slice(dash + 1)}`;
+    }
+  }
+  return null;
+}
+
+async function fetchHfSpaceRuntimeStage(
+  rawUrl?: string,
+  spaceUrl?: string
+): Promise<{ stage: string; sdk?: string; hardware?: string } | null> {
+  const repoSlug = extractHfRepoSlugFromUrl(rawUrl, spaceUrl);
+  if (!repoSlug) return null;
+  try {
+    const res = await fetch(`https://huggingface.co/api/spaces/${repoSlug}`, {
+      method: 'GET',
+      headers: getHfRequestHeaders(),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as any;
+    return {
+      stage: String(data?.runtime?.stage || ''),
+      sdk: typeof data?.sdk === 'string' ? data.sdk : undefined,
+      hardware:
+        typeof data?.runtime?.hardware?.requested === 'string'
+          ? data.runtime.hardware.requested
+          : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatHfStageMessage(stageInfo: { stage: string; sdk?: string; hardware?: string } | null): string {
+  const stage = stageInfo?.stage || '';
+  if (stage === 'NO_APP_FILE') {
+    return 'Space has no app.py yet (status: NO_APP_FILE). Add requirements.txt and app.py in your Hugging Face Space Files tab to build it.';
+  }
+  if (stage === 'BUILDING') {
+    return 'Space is currently building on Hugging Face (status: BUILDING). Wait 1–2 minutes and click Check Space again.';
+  }
+  if (stage === 'BUILD_ERROR' || stage === 'RUNTIME_ERROR') {
+    return `Space failed with ${stage} on Hugging Face. Check the Logs tab on your Space page for details.`;
+  }
+  if (stage === 'SLEEPING' || stage === 'PAUSED') {
+    return `Space is ${stage.toLowerCase()}. Open your Space URL once to wake it up.`;
+  }
+  return 'Space returned 503 (sleeping, building, or missing app.py & requirements.txt). Add your Gradio ZeroGPU files or check Space Logs on hf.co.';
+}
+
+export async function checkHfSpaceHealth(rawSpaceUrl?: string): Promise<{
+  ok: boolean;
+  status: number;
+  spaceUrl: string;
+  state: 'ready' | 'sleeping_or_building' | 'unreachable' | 'misconfigured';
+  message: string;
+  runtimeStage?: string;
+  models?: string[];
+  defaultModel?: string;
+}> {
+  const spaceUrl = normalizeHfSpaceUrl(rawSpaceUrl);
+  const headers = getHfRequestHeaders();
+  try {
+    const probes = [
+      { path: '/gradio_api/info', kind: 'gradio' as const },
+      { path: '/info', kind: 'gradio' as const },
+      { path: '/health', kind: 'fastapi' as const },
+    ];
+
+    let lastStatus = 0;
+    for (const probe of probes) {
+      const res = await fetch(`${spaceUrl}${probe.path}`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      lastStatus = res.status;
+
+      if (res.status === 503) {
+        const runtime = await fetchHfSpaceRuntimeStage(rawSpaceUrl, spaceUrl);
+        return {
+          ok: false,
+          status: 503,
+          spaceUrl,
+          state:
+            runtime?.stage === 'NO_APP_FILE' ||
+            runtime?.stage === 'BUILD_ERROR' ||
+            runtime?.stage === 'RUNTIME_ERROR'
+              ? 'misconfigured'
+              : 'sleeping_or_building',
+          runtimeStage: runtime?.stage || undefined,
+          message: formatHfStageMessage(runtime),
+        };
+      }
+
+      if (res.status === 404) {
+        continue;
+      }
+
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as any;
+          if (probe.kind === 'gradio') {
+            const endpoints = data?.named_endpoints || {};
+            const hasTranscribe = Boolean(
+              endpoints['/transcribe'] || endpoints['transcribe']
+            );
+            if (!hasTranscribe && Object.keys(endpoints).length > 0) {
+              return {
+                ok: false,
+                status: res.status,
+                spaceUrl,
+                state: 'misconfigured',
+                message:
+                  'Gradio Space is running, but api_name="transcribe" was not found. Make sure your click/Interface sets api_name="transcribe".',
+              };
+            }
+            return {
+              ok: true,
+              status: res.status,
+              spaceUrl,
+              state: 'ready',
+              message: 'Gradio ZeroGPU Space online (/transcribe endpoint ready)',
+              models: ['turbo', 'small', 'base'],
+              defaultModel: 'turbo',
+            };
+          }
+
+          return {
+            ok: true,
+            status: res.status,
+            spaceUrl,
+            state: 'ready',
+            message: `Connected (${Array.isArray(data.models) ? data.models.join(', ') : 'faster-whisper ready'})`,
+            models: Array.isArray(data.models) ? data.models : undefined,
+            defaultModel: typeof data.default_model === 'string' ? data.default_model : undefined,
+          };
+        }
+        return {
+          ok: true,
+          status: res.status,
+          spaceUrl,
+          state: 'ready',
+          message: 'Space is awake and reachable.',
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      status: lastStatus || 404,
+      spaceUrl,
+      state: 'misconfigured',
+      message: `Space responded with HTTP ${lastStatus || 404}. Verify your Gradio app.py is running.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      spaceUrl,
+      state: 'unreachable',
+      message: `Could not reach ${spaceUrl}: ${(err as Error).message}`,
+    };
+  }
+}
+*/
 
 export function getSummaryLlmModel(): string {
   return (process.env.GROQ_SUMMARY_MODEL?.trim() || 'openai/gpt-oss-20b').replace(/:free$/i, '');
@@ -155,11 +507,39 @@ export async function transcribeAudioBufferWithGroq(
   }
 
   if (!res.ok) {
+    const rateLimit = parseGroqRateLimitHeaders(res.headers);
+    void recordGroqModelUsage({
+      role: 'stt',
+      modelId: activeModel,
+      ok: false,
+      isRateLimited: res.status === 429,
+      audioBytes: audioBuffer.length,
+      rateLimit,
+    });
     const errText = await res.text();
     throw new Error(`Groq Whisper STT error (${res.status}): ${errText}`);
   }
 
+  const rateLimit = parseGroqRateLimitHeaders(res.headers);
   const data = (await res.json()) as any;
+  const lastSegEnd =
+    Array.isArray(data.segments) && data.segments.length > 0
+      ? Number(data.segments[data.segments.length - 1]?.end || 0)
+      : 0;
+  const detectedDurationSec = Number(data.duration || lastSegEnd || 0);
+  const estimatedWavSec =
+    audioFormat === 'wav' && audioBuffer.length > 44 ? (audioBuffer.length - 44) / 32000 : 0;
+  const recordedAudioSec =
+    detectedDurationSec > 0 ? detectedDurationSec : Number(estimatedWavSec.toFixed(2));
+
+  void recordGroqModelUsage({
+    role: 'stt',
+    modelId: activeModel,
+    ok: true,
+    audioSeconds: recordedAudioSec,
+    audioBytes: audioBuffer.length,
+    rateLimit,
+  });
 
   if (Array.isArray(data.segments) && data.segments.length > 0) {
     let hasSpeakerTags = false;
@@ -208,11 +588,281 @@ export async function transcribeAudioBufferWithGroq(
   };
 }
 
+/*
+// Disabled: Hugging Face Space Gradio SSE parser & audio transcription handler
+function parseGradioSseResponse(sseBody: string): any {
+  const lines = sseBody.split(/\r?\n/);
+  let currentEvent = '';
+  let lastCompleteData: string | null = null;
+  let lastErrorData: string | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line) {
+      currentEvent = '';
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim().toLowerCase();
+      continue;
+    }
+    if (line.startsWith('data:')) {
+      const payloadStr = line.slice(5).trim();
+      if (currentEvent === 'complete') {
+        lastCompleteData = payloadStr;
+      } else if (currentEvent === 'error') {
+        lastErrorData = payloadStr;
+      }
+    }
+  }
+
+  if (lastErrorData !== null) {
+    let parsedErr = lastErrorData;
+    try {
+      const maybe = JSON.parse(lastErrorData);
+      if (typeof maybe === 'string') parsedErr = maybe;
+      else if (maybe && typeof maybe.error === 'string') {
+        parsedErr = maybe.title ? `${maybe.title}: ${maybe.error}` : maybe.error;
+      } else if (maybe && typeof maybe.message === 'string') {
+        parsedErr = maybe.message;
+      }
+    } catch {
+      // keep raw string
+    }
+    const baseMsg = parsedErr || 'ZeroGPU execution failed (check Space logs or quota).';
+    const isWorkerCrash = /zerogpu worker error/i.test(baseMsg);
+    throw new Error(
+      isWorkerCrash
+        ? `Gradio ZeroGPU Space error: ${baseMsg}. Update your Space's requirements.txt & app.py from "Gradio Files", or switch Voice / STT Model to Groq Whisper.`
+        : `Gradio ZeroGPU Space error: ${baseMsg}`
+    );
+  }
+
+  if (lastCompleteData === null) {
+    throw new Error('Gradio Space stream ended without a completion payload.');
+  }
+
+  const arr = JSON.parse(lastCompleteData);
+  const first = Array.isArray(arr) ? arr[0] : arr;
+  if (typeof first === 'string') {
+    const trimmed = first.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return { text: trimmed };
+      }
+    }
+    return { text: trimmed };
+  }
+  return first || { text: '' };
+}
+
+export async function transcribeAudioBufferWithHfSpace(
+  audioBuffer: Buffer,
+  audioFormat: string,
+  sessionId: string,
+  timeOffsetSec = 0,
+  options?: {
+    promptHint?: string;
+    assignSequentialSpeakers?: boolean;
+    modelSize?: 'base' | 'small' | 'turbo';
+    spaceUrl?: string;
+  }
+): Promise<{ segments: TranscriptSegmentDTO[]; engineUsed: string; hadExplicitSpeakers: boolean }> {
+  const spaceUrl = normalizeHfSpaceUrl(options?.spaceUrl);
+  const modelSize: 'base' | 'small' | 'turbo' =
+    options?.modelSize === 'turbo'
+      ? 'turbo'
+      : options?.modelSize === 'small'
+        ? 'small'
+        : 'base';
+  const mimeType = formatToMimeType(audioFormat);
+  const filename = `audio.${audioFormat || 'wav'}`;
+  const hfHeaders = getHfRequestHeaders();
+  const promptHint = options?.promptHint?.trim().slice(-220) || '';
+
+  let data: any;
+  try {
+    const uploadForm = new FormData();
+    uploadForm.append('files', new Blob([new Uint8Array(audioBuffer)], { type: mimeType }), filename);
+
+    let apiPrefix = '/gradio_api';
+    let uploadRes = await fetch(`${spaceUrl}/gradio_api/upload`, {
+      method: 'POST',
+      headers: hfHeaders,
+      body: uploadForm,
+      signal: AbortSignal.timeout(45000),
+    });
+
+    if (uploadRes.status === 404) {
+      apiPrefix = '';
+      const retryForm = new FormData();
+      retryForm.append('files', new Blob([new Uint8Array(audioBuffer)], { type: mimeType }), filename);
+      uploadRes = await fetch(`${spaceUrl}/upload`, {
+        method: 'POST',
+        headers: hfHeaders,
+        body: retryForm,
+        signal: AbortSignal.timeout(45000),
+      });
+    }
+
+    if (uploadRes.status === 503) {
+      throw new Error(
+        `Hugging Face Space (${spaceUrl}) returned 503 — it is sleeping, building, or waiting for app.py. Wake/deploy the Space or switch back to Groq Whisper.`
+      );
+    }
+
+    if (!uploadRes.ok) {
+      const errText = await uploadRes.text().catch(() => '');
+      throw new Error(`Gradio audio upload failed (${uploadRes.status}): ${errText.slice(0, 240)}`);
+    }
+
+    const uploadedPaths = (await uploadRes.json()) as unknown;
+    const serverFilePath = Array.isArray(uploadedPaths) ? String(uploadedPaths[0] || '') : '';
+    if (!serverFilePath) {
+      throw new Error('Gradio upload did not return a file path.');
+    }
+
+    const callRes = await fetch(`${spaceUrl}${apiPrefix}/call/transcribe`, {
+      method: 'POST',
+      headers: {
+        ...hfHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        data: [
+          {
+            path: serverFilePath,
+            meta: { _type: 'gradio.FileData' },
+          },
+          modelSize,
+          promptHint,
+        ],
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (callRes.status === 503) {
+      throw new Error(
+        `Hugging Face Space (${spaceUrl}) returned 503 — waking up or busy. Try again shortly or switch to Groq Whisper.`
+      );
+    }
+
+    if (!callRes.ok) {
+      const errText = await callRes.text().catch(() => '');
+      throw new Error(`Gradio /call/transcribe failed (${callRes.status}): ${errText.slice(0, 240)}`);
+    }
+
+    const callJson = (await callRes.json()) as { event_id?: string };
+    const eventId = callJson?.event_id;
+    if (!eventId) {
+      throw new Error('Gradio Space did not return an event_id for /transcribe.');
+    }
+
+    const sseRes = await fetch(`${spaceUrl}${apiPrefix}/call/transcribe/${encodeURIComponent(eventId)}`, {
+      method: 'GET',
+      headers: hfHeaders,
+      signal: AbortSignal.timeout(95000),
+    });
+
+    if (!sseRes.ok) {
+      const errText = await sseRes.text().catch(() => '');
+      throw new Error(`Gradio result stream failed (${sseRes.status}): ${errText.slice(0, 240)}`);
+    }
+
+    const sseBody = await sseRes.text();
+    data = parseGradioSseResponse(sseBody);
+  } catch (err) {
+    const msg = (err as Error).message || 'Unknown Gradio error';
+    if (msg.includes('Hugging Face Space') || msg.includes('Gradio')) {
+      throw err;
+    }
+    throw new Error(
+      `Hugging Face Space (${spaceUrl}) connection failed: ${msg}. Switch to Groq Whisper or check your Space status.`
+    );
+  }
+
+  const resolvedModel =
+    typeof data?.model === 'string' && data.model.trim() ? data.model.trim() : modelSize;
+  const engineUsed = `hf-zerogpu (faster-whisper-${resolvedModel})`;
+
+  if (Array.isArray(data?.segments) && data.segments.length > 0) {
+    let hasSpeakerTags = false;
+    const segments = data.segments
+      .filter((seg: any) => seg && typeof seg.text === 'string' && seg.text.trim())
+      .map((seg: any, idx: number) => {
+        if (seg.speaker || seg.speakerId) hasSpeakerTags = true;
+        return {
+          id: uuidv4(),
+          sessionId,
+          speakerId:
+            seg.speaker ||
+            seg.speakerId ||
+            (options?.assignSequentialSpeakers ? 'SPEAKER_00' : `SPEAKER_0${idx % 2}`),
+          start: Number(((Number(seg.start) || 0) + timeOffsetSec).toFixed(2)),
+          end: Number(
+            ((Number(seg.end) || (Number(seg.start) || 0) + 4) + timeOffsetSec).toFixed(2)
+          ),
+          text: seg.text.trim(),
+          isFinal: true,
+          orderIndex: idx,
+        };
+      });
+    return {
+      segments,
+      engineUsed,
+      hadExplicitSpeakers: hasSpeakerTags,
+    };
+  }
+
+  const text = (data?.text || '').trim();
+  if (!text) {
+    return { segments: [], engineUsed, hadExplicitSpeakers: false };
+  }
+
+  const { segments } = parseManualTranscript(text, sessionId, 'txt');
+  return {
+    segments: segments.map((seg, idx) => ({
+      ...seg,
+      start: Number((seg.start + timeOffsetSec).toFixed(2)),
+      end: Number((seg.end + timeOffsetSec).toFixed(2)),
+      orderIndex: idx,
+    })),
+    engineUsed,
+    hadExplicitSpeakers: false,
+  };
+}
+*/
+
+export async function transcribeAudioBuffer(
+  audioBuffer: Buffer,
+  audioFormat: string,
+  sessionId: string,
+  timeOffsetSec = 0,
+  options?: {
+    promptHint?: string;
+    assignSequentialSpeakers?: boolean;
+    sttEngine?: SttEngineId;
+    // hfSpaceUrl?: string;
+  }
+): Promise<{ segments: TranscriptSegmentDTO[]; engineUsed: string; hadExplicitSpeakers: boolean }> {
+  // Always route STT to Groq Whisper (whisper-large-v3-turbo); HF Space routing commented out:
+  // const engine = normalizeSttEngine(options?.sttEngine);
+  // if (engine !== 'groq-whisper') { ... transcribeAudioBufferWithHfSpace(...) }
+
+  return transcribeAudioBufferWithGroq(audioBuffer, audioFormat, sessionId, timeOffsetSec, {
+    promptHint: options?.promptHint,
+    assignSequentialSpeakers: options?.assignSequentialSpeakers,
+  });
+}
+
 export async function transcribeUploadedMediaWithGroq(
   filePath: string,
   originalFilename: string,
   providedMimeType: string,
-  sessionId: string
+  sessionId: string,
+  options?: { sttEngine?: SttEngineId }
 ): Promise<{ engine: string; segments: TranscriptSegmentDTO[] }> {
   const wavPath = `${filePath}.16k.wav`;
   let targetPath = filePath;
@@ -230,11 +880,15 @@ export async function transcribeUploadedMediaWithGroq(
 
   try {
     const audioBytes = fs.readFileSync(targetPath);
-    const { segments, engineUsed } = await transcribeAudioBufferWithGroq(
+    const { segments, engineUsed } = await transcribeAudioBuffer(
       audioBytes,
       audioFormat,
       sessionId,
-      0
+      0,
+      {
+        sttEngine: options?.sttEngine,
+        // hfSpaceUrl: options?.hfSpaceUrl,
+      }
     );
     return {
       engine: engineUsed,
@@ -292,8 +946,10 @@ export function createLiveSttSession(
   onSegment: (segment: TranscriptSegmentDTO) => void | Promise<void>,
   onError: (message: string) => void,
   onEngineResolved: (engine: string) => void | Promise<void>,
-  onChunkProcessed?: () => void
+  onChunkProcessed?: () => void,
+  options?: { sttEngine?: SttEngineId }
 ): LiveSttSession {
+  const selectedEngine = normalizeSttEngine(options?.sttEngine);
   let lastEngine = `groq (${getGroqSttModel()})`;
   void onEngineResolved(lastEngine);
   let fallbackElapsedSec = 0;
@@ -345,9 +1001,11 @@ export function createLiveSttSession(
             }
 
             const { segments, engineUsed, hadExplicitSpeakers } =
-              await transcribeAudioBufferWithGroq(bytes, format, sessionId, sliceOffset, {
+              await transcribeAudioBuffer(bytes, format, sessionId, sliceOffset, {
                 promptHint: lastEmittedText,
                 assignSequentialSpeakers: true,
+                sttEngine: selectedEngine,
+                // hfSpaceUrl: selectedSpaceUrl,
               });
 
             if (engineUsed !== lastEngine) {
@@ -449,11 +1107,31 @@ async function callTieredChat(
   }
 
   if (!res.ok) {
+    const rateLimit = parseGroqRateLimitHeaders(res.headers);
+    void recordGroqModelUsage({
+      role: tier,
+      modelId: model,
+      ok: false,
+      isRateLimited: res.status === 429,
+      rateLimit,
+    });
     const errText = await res.text();
     throw new Error(`Groq AI error (${res.status}): ${errText}`);
   }
 
+  const rateLimit = parseGroqRateLimitHeaders(res.headers);
   const data = (await res.json()) as any;
+  const usage = data?.usage || {};
+  void recordGroqModelUsage({
+    role: tier,
+    modelId: model,
+    ok: true,
+    promptTokens: Number(usage.prompt_tokens || 0),
+    completionTokens: Number(usage.completion_tokens || 0),
+    totalTokens: Number(usage.total_tokens || 0),
+    rateLimit,
+  });
+
   const content = (data.choices?.[0]?.message?.content || '').trim();
   if (!content) {
     throw new Error(`Groq AI (${model}) returned an empty response.`);
@@ -707,7 +1385,8 @@ ${groundingContext}`;
 export async function answerHeardAudioQuestion(
   filePath: string,
   originalFilename: string,
-  providedMimeType: string
+  providedMimeType: string,
+  options?: { sttEngine?: SttEngineId }
 ): Promise<{ questionText: string; answerMarkdown: string; engine: string }> {
   const wavPath = `${filePath}.16k.wav`;
   let targetPath = filePath;
@@ -727,11 +1406,15 @@ export async function answerHeardAudioQuestion(
     const audioBytes = fs.readFileSync(targetPath);
 
     // Groq Whisper Large STT -> Fast 1-3 line reply via openai/gpt-oss-20b
-    const { segments, engineUsed } = await transcribeAudioBufferWithGroq(
+    const { segments, engineUsed } = await transcribeAudioBuffer(
       audioBytes,
       audioFormat,
       'quick-listen',
-      0
+      0,
+      {
+        sttEngine: options?.sttEngine,
+        // hfSpaceUrl: options?.hfSpaceUrl,
+      }
     );
     const questionText = segments
       .map((s) => s.text.trim())

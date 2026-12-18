@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   Check,
+  LogIn,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -20,19 +21,24 @@ import { ArtifactStudio } from './components/ArtifactStudio';
 import { SetupGuideView } from './components/SetupGuideView';
 import { HomeView } from './components/HomeView';
 import { SessionsView } from './components/SessionsView';
+import { SettingsView } from './components/SettingsView';
+import { AuthModal } from './components/AuthModal';
 import { QuickListenDock } from './components/QuickListenDock';
-import type {
-  ArtifactType,
-  GeneratedArtifactDTO,
-  InputSourceType,
-  SelectedOutputs,
-  SessionDetailDTO,
-  SessionDTO,
-  SystemCapabilities,
-  TranscriptSegmentDTO,
+import {
+  // DEFAULT_HF_SPACE_URL,
+  type ArtifactType,
+  type AuthUserDTO,
+  type GeneratedArtifactDTO,
+  type InputSourceType,
+  type SelectedOutputs,
+  type SessionDetailDTO,
+  type SessionDTO,
+  type SttEngineId,
+  type SystemCapabilities,
+  type TranscriptSegmentDTO,
 } from './types/session';
 
-type TopView = 'home' | 'workspace' | 'sessions' | 'setup';
+type TopView = 'home' | 'workspace' | 'sessions' | 'settings' | 'setup';
 
 interface AppToast {
   id: number;
@@ -56,6 +62,16 @@ export default function App() {
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [loadingSession, setLoadingSession] = useState(true);
+  const [authUser, setAuthUser] = useState<AuthUserDTO | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
+
+  // STT Engine locked to Groq Whisper Large v3 Turbo (HF Space selector commented out)
+  const sttEngine: SttEngineId = 'groq-whisper';
+  /*
+  const [sttEngine, setSttEngine] = useState<SttEngineId>('groq-whisper');
+  const [hfSpaceUrl, setHfSpaceUrl] = useState<string>(DEFAULT_HF_SPACE_URL);
+  */
 
   const toastTimerRef = useRef<number | null>(null);
   const cheatBufferRef = useRef<string>('');
@@ -120,17 +136,32 @@ export default function App() {
 
   const loadCapabilities = useCallback(async () => {
     try {
-      const res = await fetch('/api/capabilities');
-      if (res.ok) setCapabilities(await res.json());
+      const res = await fetch('/api/capabilities', { credentials: 'include' });
+      if (res.ok) {
+        const data: SystemCapabilities = await res.json();
+        setCapabilities(data);
+      }
     } catch {
       // ignore transient network check error
+    }
+  }, []);
+
+  const loadAuthUser = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/me', { credentials: 'include' });
+      if (res.ok) {
+        const data = await res.json();
+        setAuthUser(data.user || null);
+      }
+    } catch {
+      // ignore transient auth check error
     }
   }, []);
 
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     setLoadingSession(true);
     try {
-      const res = await fetch(`/api/sessions/${sessionId}`);
+      const res = await fetch(`/api/sessions/${sessionId}`, { credentials: 'include' });
       if (!res.ok) throw new Error('Failed to load session');
       const data: SessionDetailDTO = await res.json();
       setActiveDetail(data);
@@ -147,15 +178,16 @@ export default function App() {
   const refreshSessionList = useCallback(
     async (selectId?: string) => {
       try {
-        const res = await fetch('/api/sessions');
+        const res = await fetch('/api/sessions', { credentials: 'include' });
         const data = await res.json();
         const list: SessionDTO[] = data.sessions || [];
         setSessions(list);
         if (selectId) {
           await loadSessionDetail(selectId);
-        } else if (list.length > 0 && !activeDetail) {
+        } else if (list.length > 0 && (!activeDetail || !list.some((s) => s.id === activeDetail.session.id))) {
           await loadSessionDetail(list[0].id);
         } else if (list.length === 0) {
+          setActiveDetail(null);
           setLoadingSession(false);
         }
       } catch (err) {
@@ -169,9 +201,10 @@ export default function App() {
   // Initial load & Socket.io connection
   useEffect(() => {
     loadCapabilities();
+    loadAuthUser();
     refreshSessionList();
 
-    const socket = io({ transports: ['websocket', 'polling'] });
+    const socket = io({ transports: ['polling', 'websocket'] });
     socketRef.current = socket;
 
     socket.on('transcript:segment', (segment: TranscriptSegmentDTO) => {
@@ -312,10 +345,12 @@ export default function App() {
       const res = await fetch('/api/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           title: `${sourceLabel} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
           sourceType,
           provider: 'groq',
+          sttEngine,
         }),
       });
       const data = await res.json();
@@ -341,7 +376,10 @@ export default function App() {
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
-      const res = await fetch(`/api/sessions/${sessionId}`, { method: 'DELETE' });
+      const res = await fetch(`/api/sessions/${sessionId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
       if (!res.ok) return;
       const remaining = sessions.filter((s) => s.id !== sessionId);
       setSessions(remaining);
@@ -476,7 +514,11 @@ export default function App() {
       updateLevel();
 
       socketRef.current?.emit('session:join', { sessionId: activeDetail.session.id });
-      socketRef.current?.emit('capture:start', { sessionId: activeDetail.session.id });
+      socketRef.current?.emit('capture:start', {
+        sessionId: activeDetail.session.id,
+        sttEngine,
+        // hfSpaceUrl,
+      });
 
       captureActiveRef.current = true;
       const sessionIdForCapture = activeDetail.session.id;
@@ -744,6 +786,8 @@ export default function App() {
     try {
       const formData = new FormData();
       formData.append('media', file);
+      formData.append('sttEngine', sttEngine);
+      // formData.append('hfSpaceUrl', hfSpaceUrl);
 
       const data = await new Promise<{
         session: SessionDTO;
@@ -751,6 +795,7 @@ export default function App() {
       } | null>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         uploadXhrRef.current = xhr;
+        xhr.withCredentials = true;
         xhr.open('POST', `/api/sessions/${activeDetail.session.id}/upload`);
 
         xhr.upload.onprogress = (evt) => {
@@ -844,6 +889,7 @@ export default function App() {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({ text, formatHint }),
         }
       );
@@ -873,6 +919,7 @@ export default function App() {
     const res = await fetch(`/api/sessions/${activeDetail.session.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify(patch),
     });
     if (res.ok) {
@@ -882,12 +929,57 @@ export default function App() {
     }
   };
 
+  /*
+  // Disabled Hugging Face STT & Space URL handlers (always uses Groq Whisper Large v3 Turbo)
+  const handleChangeSttEngine = (nextEngine: SttEngineId) => { ... };
+  const handleChangeHfSpaceUrl = (nextUrl: string) => { ... };
+  */
+
+  const handleOpenAuthModal = (mode: 'login' | 'register' = 'login') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
+  };
+
+  const handleAuthenticatedUser = async (
+    user: AuthUserDTO,
+    authMode: 'login' | 'register' | 'google'
+  ) => {
+    setAuthUser(user);
+    await refreshSessionList();
+    showToast({
+      title:
+        authMode === 'register'
+          ? 'Account created'
+          : authMode === 'google'
+            ? 'Signed in with Google'
+            : 'Signed in',
+      description: `Welcome${user.name ? `, ${user.name}` : ''}. Your account is synced.`,
+      variant: 'success',
+    });
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      setAuthUser(null);
+      await refreshSessionList();
+      showToast({
+        title: 'Signed out',
+        description: 'You have been signed out of your Minutly account.',
+        variant: 'info',
+      });
+    } catch (err) {
+      setErrorBanner((err as Error).message);
+    }
+  };
+
   const handleRenameSessionById = async (sessionId: string, title: string) => {
     const clean = title.trim();
     if (!clean) return;
     const res = await fetch(`/api/sessions/${sessionId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ title: clean }),
     });
     if (res.ok) {
@@ -915,6 +1007,7 @@ export default function App() {
       const res = await fetch(`/api/sessions/${activeDetail.session.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           title: nextTitle,
           notes: notesDraft.trim(),
@@ -948,6 +1041,7 @@ export default function App() {
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/speakers`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ speakerId, displayName }),
     });
     if (res.ok) {
@@ -961,6 +1055,7 @@ export default function App() {
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/speakers`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ clearAll: true }),
     });
     if (res.ok) {
@@ -984,6 +1079,7 @@ export default function App() {
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify(patch),
       }
     );
@@ -1004,7 +1100,7 @@ export default function App() {
     if (!activeDetail) return;
     const res = await fetch(
       `/api/sessions/${activeDetail.session.id}/segments/${segmentId}`,
-      { method: 'DELETE' }
+      { method: 'DELETE', credentials: 'include' }
     );
     if (res.ok) {
       setActiveDetail((prev) =>
@@ -1022,6 +1118,7 @@ export default function App() {
     if (!activeDetail) return;
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/segments`, {
       method: 'DELETE',
+      credentials: 'include',
     });
     if (res.ok) {
       setActiveDetail((prev) => (prev ? { ...prev, segments: [] } : prev));
@@ -1047,6 +1144,7 @@ export default function App() {
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/segments`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({
         speakerId,
         start,
@@ -1078,6 +1176,7 @@ export default function App() {
       const res = await fetch(`/api/sessions/${activeDetail.session.id}/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           outputs,
           customPreset,
@@ -1113,6 +1212,7 @@ export default function App() {
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({ content }),
       }
     );
@@ -1184,6 +1284,17 @@ export default function App() {
           >
             Sessions
           </button>
+          <button
+            type="button"
+            onClick={() => setTopView('settings')}
+            className={`whitespace-nowrap shrink-0 transition-colors hover:text-[#0F172A] cursor-pointer ${
+              topView === 'settings'
+                ? 'text-[#0F172A] underline underline-offset-8 decoration-[#1D4ED8] decoration-2'
+                : ''
+            }`}
+          >
+            Settings
+          </button>
           {setupUnlocked && (
             <button
               type="button"
@@ -1200,6 +1311,44 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
+          {authUser ? (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setTopView('settings');
+              }}
+              title={`Signed in as ${authUser.email}`}
+              className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-white border border-[#E2E8F0] hover:bg-[#F8FAFC] text-xs font-medium text-[#0F172A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {authUser.avatarUrl ? (
+                <img
+                  src={authUser.avatarUrl}
+                  alt={authUser.name}
+                  referrerPolicy="no-referrer"
+                  className="w-5 h-5 rounded-full object-cover shrink-0"
+                />
+              ) : (
+                <span className="w-5 h-5 rounded-full bg-[#1D4ED8] text-white text-[10px] font-semibold flex items-center justify-center shrink-0">
+                  {authUser.name.slice(0, 1).toUpperCase()}
+                </span>
+              )}
+              <span className="max-w-[110px] truncate">{authUser.name}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                handleOpenAuthModal('login');
+              }}
+              className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white border border-[#E2E8F0] text-[#0F172A] rounded-full hover:bg-[#F8FAFC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Sign In</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -1278,6 +1427,32 @@ export default function App() {
             >
               Sessions
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTopView('settings');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                topView === 'settings'
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+              }`}
+            >
+              Settings
+            </button>
+            {!authUser && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  handleOpenAuthModal('login');
+                }}
+                className="w-full text-left px-3.5 py-2.5 rounded-xl text-sm font-medium text-[#1D4ED8] hover:bg-[#EFF6FF] transition-colors cursor-pointer"
+              >
+                Sign In / Create Account
+              </button>
+            )}
             {setupUnlocked && (
               <button
                 type="button"
@@ -1301,9 +1476,9 @@ export default function App() {
       {/* Error Notice */}
       {errorBanner && (
         <div className="bg-[#FEF2F2] border-b border-[#FECACA] px-4 sm:px-6 py-2.5 flex items-center justify-between gap-4 text-xs text-[#991B1B] no-print">
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertCircle className="w-4 h-4 shrink-0 text-[#DC2626]" />
-            <span className="truncate">{errorBanner}</span>
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 text-[#DC2626] mt-0.5" />
+            <span className="break-words leading-relaxed">{errorBanner}</span>
           </div>
           <button
             type="button"
@@ -1324,6 +1499,16 @@ export default function App() {
             onCreateSession={() => handleCreateSession('live')}
             onRenameSession={handleRenameSessionById}
             onDeleteSession={handleDeleteSession}
+          />
+        </main>
+      ) : topView === 'settings' ? (
+        <main className="flex-1">
+          <SettingsView
+            user={authUser}
+            capabilities={capabilities}
+            onOpenAuthModal={handleOpenAuthModal}
+            onLogout={handleLogout}
+            onShowToast={showToast}
           />
         </main>
       ) : topView === 'setup' && setupUnlocked ? (
@@ -1654,6 +1839,14 @@ export default function App() {
       <QuickListenDock
         displayCaptureBlocked={displayCaptureBlocked}
         onShowToast={showToast}
+      />
+
+      {/* User Login & Sign-Up Modal (Google OAuth + Email Login) */}
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authModalMode}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={handleAuthenticatedUser}
       />
 
       {/* Editorial Floating Toast Notification */}

@@ -17,6 +17,8 @@ import {
   X,
 } from 'lucide-react';
 
+// import type { SttEngineId } from '../types/session';
+
 interface QuickAnswerItem {
   id: string;
   questionText: string;
@@ -29,6 +31,10 @@ interface QuickAnswerItem {
 
 interface QuickListenDockProps {
   displayCaptureBlocked: boolean;
+  // Disabled STT selector / HF Space props:
+  // sttEngine: SttEngineId;
+  // hfSpaceUrl: string;
+  // onChangeSttEngine: (engine: SttEngineId) => void;
   onShowToast: (toast: {
     title: string;
     description?: string;
@@ -280,6 +286,8 @@ export const QuickListenDock: React.FC<QuickListenDockProps> = ({
         const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
         const formData = new FormData();
         formData.append('audio', blob, `quick-listen.${ext}`);
+        formData.append('sttEngine', 'groq-whisper');
+        // formData.append('hfSpaceUrl', hfSpaceUrl);
 
         const res = await fetch('/api/quick-listen/answer', {
           method: 'POST',
@@ -885,13 +893,24 @@ export const QuickListenDock: React.FC<QuickListenDockProps> = ({
           )}
         </button>
 
-        <div className="flex items-center gap-2.5 text-[11px] text-[#64748B]">
-          <span className="hidden sm:inline">
-            Shortcut:{' '}
-            <kbd className="px-1.5 py-0.5 bg-white border border-[#E2E8F0] rounded text-[10px] font-mono text-[#0F172A]">
-              \
-            </kbd>
-          </span>
+        <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
+          {/*
+          // Disabled: Quick Listen STT dropdown (locked to Groq Whisper Large v3 Turbo)
+          <select
+            aria-label="Quick Listen STT engine"
+            disabled={isListening || isAnswering}
+            value={sttEngine}
+            onChange={(e) => onChangeSttEngine(e.target.value as SttEngineId)}
+            className="text-[10px] font-medium bg-white border border-[#E2E8F0] rounded-full px-2 py-1 text-[#0F172A] max-w-[165px] truncate focus:outline-none disabled:opacity-60 cursor-pointer"
+            title="Select speech-to-text model"
+          >
+            <option value="groq-whisper">Groq Whisper</option>
+            <option value="hf-faster-whisper-turbo">HF ZeroGPU · turbo</option>
+            <option value="hf-faster-whisper-small">HF ZeroGPU · small</option>
+            <option value="hf-faster-whisper-base">HF ZeroGPU · base</option>
+          </select>
+          */}
+          <span>Groq Whisper · \ hotkey</span>
           {items.length > 0 && (
             <button
               type="button"

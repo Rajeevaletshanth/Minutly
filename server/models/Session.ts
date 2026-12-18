@@ -2,6 +2,7 @@ import mongoose, { Schema, Document } from 'mongoose';
 
 export interface ISessionDocument extends Document {
   sessionId: string;
+  userId?: string;
   title: string;
   sourceType: 'live' | 'upload' | 'manual';
   status: 'idle' | 'capturing' | 'transcribing' | 'ready' | 'error';
@@ -23,6 +24,12 @@ export interface ISessionDocument extends Document {
     sizeBytes?: number;
   };
   transcriptionEngine?: string;
+  sttEngine?: 'groq-whisper';
+  // Disabled Hugging Face STT variants (kept for reference):
+  //   | 'hf-faster-whisper-turbo'
+  //   | 'hf-faster-whisper-small'
+  //   | 'hf-faster-whisper-base';
+  // hfSpaceUrl?: string;
   notes?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -31,6 +38,7 @@ export interface ISessionDocument extends Document {
 const SessionSchema = new Schema<ISessionDocument>(
   {
     sessionId: { type: String, required: true, unique: true, index: true },
+    userId: { type: String, index: true, default: '' },
     title: { type: String, required: true, trim: true, default: 'Untitled Session' },
     sourceType: {
       type: String,
@@ -64,6 +72,12 @@ const SessionSchema = new Schema<ISessionDocument>(
       sizeBytes: Number,
     },
     transcriptionEngine: { type: String, default: '' },
+    sttEngine: {
+      type: String,
+      enum: ['groq-whisper'],
+      default: 'groq-whisper',
+    },
+    // hfSpaceUrl: { type: String, default: '' },
     notes: { type: String, default: '' },
   },
   { timestamps: true, collection: 'sessions' }

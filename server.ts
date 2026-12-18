@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import fs from 'fs';
 import http from 'http';
 import multer from 'multer';
@@ -8,39 +9,63 @@ import { Server as SocketIOServer } from 'socket.io';
 import { createServer as createViteServer } from 'vite';
 import { v4 as uuidv4 } from 'uuid';
 import {
+  authenticateEmailUser,
   clearSessionSegments,
   consumeStagedTemplateBinary,
   createSession,
+  createUserAuthSession,
   deleteCustomTemplate,
   deleteSession,
   deleteSingleSegment,
+  deleteUserAuthSession,
+  getAuthenticatedUserByToken,
   getCustomTemplate,
   getCustomTemplateBinary,
   getSessionDetail,
   initDatabase,
   isMongoConnected,
   listCustomTemplates,
+  listGroqModelUsage,
   listSessions,
+  registerEmailUser,
   replaceSessionSegments,
+  resetGroqModelUsage,
   saveArtifact,
   stageUploadedTemplateBinary,
   subscribeNewsletter,
   updateSession,
   updateSingleSegment,
   upsertCustomTemplate,
+  upsertGoogleUser,
   upsertSegment,
 } from './server/services/store.ts';
+import {
+  OAUTH_STATE_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  consumeOAuthState,
+  createOAuthState,
+  getRedirectUri,
+  isAllowedRequestOrigin,
+  isGoogleOAuthConfigured,
+  renderOAuthCallbackHtml,
+} from './server/services/auth.ts';
 import {
   answerHeardAudioQuestion,
   answerTranscriptQuestion,
   buildTemplateFromExtractedText,
+  // checkHfSpaceHealth,
   createLiveSttSession,
   explainHeardAnswerMore,
   generateArtifactContent,
   getComplexLlmModel,
+  // getDefaultHfSpaceUrl,
   getGroqSttModel,
   getSummaryLlmModel,
   isGroqConfigured,
+  // isHfTokenConfigured,
+  // normalizeHfSpaceUrl,
+  normalizeSttEngine,
   transcribeUploadedMediaWithGroq,
   type LiveSttSession,
 } from './server/services/groqAi.ts';
@@ -65,7 +90,10 @@ import {
 } from './server/services/styledTemplateEngine.ts';
 import type {
   ArtifactType,
+  AuthUserDTO,
   CustomArtifactContent,
+  GroqUsageSummaryDTO,
+  SttEngineId,
   SystemCapabilities,
 } from './src/types/session.ts';
 
@@ -75,6 +103,9 @@ async function startServer() {
   await initDatabase();
 
   const app = express();
+  // Required behind AI Studio HTTPS proxy so Secure cookies persist cleanly
+  app.set('trust proxy', 1);
+
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
     cors: { origin: '*' },
@@ -82,6 +113,63 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '15mb' }));
+  app.use(cookieParser());
+
+  const BASE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+  };
+
+  const STATE_COOKIE_BASE = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  async function resolveRequestUser(req: express.Request): Promise<AuthUserDTO | null> {
+    const authHeader = req.headers.authorization;
+    const bearer =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : undefined;
+    const cookieToken =
+      typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+        ? req.cookies[SESSION_COOKIE_NAME]
+        : undefined;
+    return getAuthenticatedUserByToken(bearer || cookieToken);
+  }
+
+  function hasCookieAuthWithoutAllowedOrigin(req: express.Request): boolean {
+    const hasCookie = Boolean(req.cookies?.[SESSION_COOKIE_NAME]);
+    const hasOrigin = Boolean(req.headers.origin);
+    if (hasCookie && hasOrigin && !isAllowedRequestOrigin(req)) {
+      return true;
+    }
+    return false;
+  }
+
+  async function resolveAuthorizedSession(
+    req: express.Request,
+    res: express.Response,
+    sessionId: string
+  ) {
+    const detail = await getSessionDetail(sessionId);
+    if (!detail) {
+      res.status(404).json({ error: 'Session not found' });
+      return null;
+    }
+    if (detail.session.userId) {
+      const authUser = await resolveRequestUser(req);
+      if (!authUser || authUser.id !== detail.session.userId) {
+        res.status(403).json({ error: 'You do not have access to this session.' });
+        return null;
+      }
+    }
+    return detail;
+  }
 
   const upload = multer({
     dest: getTempUploadDir(),
@@ -101,13 +189,320 @@ async function startServer() {
     const payload: SystemCapabilities = {
       groqConfigured: isGroqConfigured(),
       sttModel: getGroqSttModel(),
+      // defaultHfSpaceUrl: getDefaultHfSpaceUrl(),
+      // hfTokenConfigured: isHfTokenConfigured(),
       summaryModel,
       complexModel,
       llmModel: `${summaryModel} · ${complexModel}`,
       ffmpegAvailable,
       mongoConnected: isMongoConnected(),
+      googleOAuthConfigured: isGoogleOAuthConfigured(),
     };
     res.json(payload);
+  });
+
+  /*
+  // Disabled: Hugging Face Space live STT health check
+  app.get('/api/stt/hf-health', async (req, res) => {
+    try {
+      const rawSpaceUrl =
+        typeof req.query.spaceUrl === 'string' ? req.query.spaceUrl : undefined;
+      const health = await checkHfSpaceHealth(rawSpaceUrl);
+      return res.json(health);
+    } catch (err) {
+      return res.status(400).json({
+        ok: false,
+        status: 400,
+        state: 'misconfigured',
+        message: (err as Error).message,
+      });
+    }
+  });
+  */
+
+  // ============================================================================
+  // User Authentication Routes (Manual Email + Google OAuth -> Node + MongoDB)
+  // ============================================================================
+
+  app.get(['/api/auth/me', '/api/auth/status'], async (req, res) => {
+    try {
+      const user = await resolveRequestUser(req);
+      return res.json({
+        authenticated: Boolean(user),
+        connected: Boolean(user),
+        user,
+        googleOAuthConfigured: isGoogleOAuthConfigured(),
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      if (hasCookieAuthWithoutAllowedOrigin(req)) {
+        return res.status(403).json({ error: 'Forbidden origin' });
+      }
+      const rawName = req.body?.name;
+      const rawEmail = req.body?.email;
+      const rawPassword = req.body?.password;
+
+      if (typeof rawEmail !== 'string' || typeof rawPassword !== 'string') {
+        return res.status(400).json({ error: 'Email and password must be valid text values.' });
+      }
+      const email = rawEmail.trim().toLowerCase();
+      const name = typeof rawName === 'string' ? rawName.trim() : '';
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (rawPassword.length < 8 || rawPassword.length > 128) {
+        return res
+          .status(400)
+          .json({ error: 'Password must be between 8 and 128 characters.' });
+      }
+      if (!name) {
+        return res.status(400).json({ error: 'Please enter your full name.' });
+      }
+
+      const user = await registerEmailUser({ name, email, password: rawPassword });
+      const session = await createUserAuthSession(
+        user.id,
+        String(req.headers['user-agent'] || '')
+      );
+      res.cookie(SESSION_COOKIE_NAME, session.rawToken, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: SESSION_TTL_MS,
+      });
+
+      return res.status(201).json({
+        authenticated: true,
+        user,
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+      });
+    } catch (err) {
+      const msg = (err as Error).message || 'Registration failed.';
+      const status = msg.includes('already exists') ? 409 : 400;
+      return res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      if (hasCookieAuthWithoutAllowedOrigin(req)) {
+        return res.status(403).json({ error: 'Forbidden origin' });
+      }
+      const rawEmail = req.body?.email;
+      const rawPassword = req.body?.password;
+
+      if (typeof rawEmail !== 'string' || typeof rawPassword !== 'string') {
+        return res.status(400).json({ error: 'Email and password must be valid text values.' });
+      }
+      const email = rawEmail.trim().toLowerCase();
+      if (!email || !rawPassword) {
+        return res.status(400).json({ error: 'Email and password are required.' });
+      }
+
+      const user = await authenticateEmailUser({ email, password: rawPassword });
+      const session = await createUserAuthSession(
+        user.id,
+        String(req.headers['user-agent'] || '')
+      );
+      res.cookie(SESSION_COOKIE_NAME, session.rawToken, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: SESSION_TTL_MS,
+      });
+
+      return res.json({
+        authenticated: true,
+        user,
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+      });
+    } catch (err) {
+      return res.status(401).json({ error: (err as Error).message || 'Invalid credentials.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      if (req.cookies?.[SESSION_COOKIE_NAME] && !isAllowedRequestOrigin(req)) {
+        return res.status(403).json({ error: 'Forbidden origin' });
+      }
+      const token =
+        typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
+          ? req.cookies[SESSION_COOKIE_NAME]
+          : undefined;
+      await deleteUserAuthSession(token);
+      res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/auth/google/url', (_req, res) => {
+    const clientId = process.env['GOOGLE_CLIENT_ID']?.trim();
+    const clientSecret = process.env['GOOGLE_CLIENT_SECRET']?.trim();
+    if (!clientId || !clientSecret) {
+      return res.status(500).json({
+        error: 'Google Sign-In is currently unavailable. Please sign in using email and password.',
+      });
+    }
+
+    const { state, nonce } = createOAuthState();
+    res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
+      ...STATE_COOKIE_BASE,
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: getRedirectUri('/auth/callback'),
+      response_type: 'code',
+      scope: 'openid email profile',
+      access_type: 'online',
+      prompt: 'select_account',
+      state,
+    });
+
+    return res.json({
+      url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+    });
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce =
+      typeof req.cookies?.[OAUTH_STATE_COOKIE_NAME] === 'string'
+        ? req.cookies[OAUTH_STATE_COOKIE_NAME]
+        : undefined;
+
+    res.clearCookie(OAUTH_STATE_COOKIE_NAME, STATE_COOKIE_BASE);
+
+    if (error || !code || !consumeOAuthState(state, stateNonce)) {
+      return res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, error || 'Invalid OAuth state'));
+    }
+
+    try {
+      const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: process.env['GOOGLE_CLIENT_ID'] || '',
+          client_secret: process.env['GOOGLE_CLIENT_SECRET'] || '',
+          code,
+          redirect_uri: getRedirectUri('/auth/callback'),
+        }),
+      });
+
+      const tokenData = (await tokenResp.json()) as {
+        access_token?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error_description || tokenData.error || 'Token exchange failed');
+      }
+
+      const profileResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: {
+          Authorization: `Bearer ${tokenData.access_token}`,
+        },
+      });
+      if (!profileResp.ok) {
+        throw new Error('Could not fetch Google profile.');
+      }
+
+      const profile = (await profileResp.json()) as {
+        sub?: string;
+        email?: string;
+        name?: string;
+        picture?: string;
+      };
+      if (!profile.sub || !profile.email) {
+        throw new Error('Google profile did not return a valid email address.');
+      }
+
+      const user = await upsertGoogleUser({
+        googleSub: profile.sub,
+        email: profile.email,
+        name: profile.name || profile.email.split('@')[0],
+        avatarUrl: profile.picture,
+      });
+
+      const session = await createUserAuthSession(
+        user.id,
+        String(req.headers['user-agent'] || '')
+      );
+
+      res.cookie(SESSION_COOKIE_NAME, session.rawToken, {
+        ...BASE_COOKIE_OPTIONS,
+        maxAge: SESSION_TTL_MS,
+      });
+
+      return res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch (err) {
+      console.error('Google OAuth callback error:', err);
+      return res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google sign-in failed. Please try again.'));
+    }
+  });
+
+  // ============================================================================
+  // Settings: Groq Model Usage Telemetry (Complex, Normal, STT)
+  // ============================================================================
+
+  app.get('/api/settings/usage', async (_req, res) => {
+    try {
+      const models = await listGroqModelUsage({
+        complex: getComplexLlmModel(),
+        summary: getSummaryLlmModel(),
+        stt: getGroqSttModel(),
+      });
+      const payload: GroqUsageSummaryDTO = {
+        groqConfigured: isGroqConfigured(),
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+        models,
+        updatedAt: new Date().toISOString(),
+      };
+      return res.json(payload);
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/settings/usage/reset', async (req, res) => {
+    try {
+      if (hasCookieAuthWithoutAllowedOrigin(req)) {
+        return res.status(403).json({ error: 'Forbidden origin' });
+      }
+      const models = await resetGroqModelUsage({
+        complex: getComplexLlmModel(),
+        summary: getSummaryLlmModel(),
+        stt: getGroqSttModel(),
+      });
+      const payload: GroqUsageSummaryDTO = {
+        groqConfigured: isGroqConfigured(),
+        storage: isMongoConnected() ? 'mongodb' : 'local',
+        models,
+        updatedAt: new Date().toISOString(),
+      };
+      return res.json(payload);
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   // Product Newsletter Subscription (stored in minutely.newsletters)
@@ -130,9 +525,13 @@ async function startServer() {
   });
 
   // Sessions CRUD
-  app.get('/api/sessions', async (_req, res) => {
+  app.get('/api/sessions', async (req, res) => {
     try {
-      const sessions = await listSessions();
+      const authUser = await resolveRequestUser(req);
+      const all = await listSessions();
+      const sessions = authUser
+        ? all.filter((s) => !s.userId || s.userId === authUser.id)
+        : all.filter((s) => !s.userId);
       res.json({ sessions });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -141,7 +540,11 @@ async function startServer() {
 
   app.post('/api/sessions', async (req, res) => {
     try {
-      const session = await createSession(req.body || {});
+      const authUser = await resolveRequestUser(req);
+      const session = await createSession({
+        ...(req.body || {}),
+        userId: authUser?.id || undefined,
+      });
       res.status(201).json({ session });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -150,10 +553,8 @@ async function startServer() {
 
   app.get('/api/sessions/:id', async (req, res) => {
     try {
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       return res.json(detail);
     } catch (err) {
       return res.status(500).json({ error: (err as Error).message });
@@ -162,6 +563,8 @@ async function startServer() {
 
   app.patch('/api/sessions/:id', async (req, res) => {
     try {
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const updated = await updateSession(req.params.id, req.body || {});
       if (!updated) {
         return res.status(404).json({ error: 'Session not found' });
@@ -175,6 +578,8 @@ async function startServer() {
 
   app.delete('/api/sessions/:id', async (req, res) => {
     try {
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const removed = await deleteSession(req.params.id);
       if (!removed) {
         return res.status(404).json({ error: 'Session not found' });
@@ -188,10 +593,8 @@ async function startServer() {
   // One-click speaker rename / mapping / clear map
   app.patch('/api/sessions/:id/speakers', async (req, res) => {
     try {
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const { speakerId, displayName, speakerMap, clearAll } = req.body || {};
 
       if (clearAll === true) {
@@ -230,8 +633,8 @@ async function startServer() {
   // Transcript segment editing
   app.post('/api/sessions/:id/segments', async (req, res) => {
     try {
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) return res.status(404).json({ error: 'Session not found' });
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const { speakerId = 'SPEAKER_00', start = 0, end = 5, text = '' } = req.body || {};
       const seg = await upsertSegment({
         id: uuidv4(),
@@ -252,6 +655,8 @@ async function startServer() {
 
   app.patch('/api/sessions/:id/segments/:segmentId', async (req, res) => {
     try {
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const updated = await updateSingleSegment(
         req.params.id,
         req.params.segmentId,
@@ -269,6 +674,8 @@ async function startServer() {
 
   app.delete('/api/sessions/:id/segments/:segmentId', async (req, res) => {
     try {
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const deleted = await deleteSingleSegment(req.params.id, req.params.segmentId);
       if (!deleted) {
         return res.status(404).json({ error: 'Segment not found' });
@@ -285,6 +692,8 @@ async function startServer() {
 
   app.delete('/api/sessions/:id/segments', async (req, res) => {
     try {
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
       const removed = await clearSessionSegments(req.params.id);
       io.to(req.params.id).emit('transcript:cleared', { sessionId: req.params.id });
       return res.json({ ok: true, removed });
@@ -296,8 +705,8 @@ async function startServer() {
   // Manual transcript import (.txt, .srt, .vtt, .json)
   app.post('/api/sessions/:id/manual-transcript', async (req, res) => {
     try {
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) return res.status(404).json({ error: 'Session not found' });
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
 
       const { text = '', formatHint } = req.body || {};
       const { segments, detectedSpeakers } = parseManualTranscript(
@@ -351,15 +760,22 @@ async function startServer() {
     });
 
     try {
-      const detail = await getSessionDetail(req.params.id);
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
       if (!detail) {
         safeUnlink(file.path);
-        return res.status(404).json({ error: 'Session not found' });
+        return;
       }
+
+      const sttEngine = normalizeSttEngine(req.body?.sttEngine || detail.session.sttEngine);
+      // Disabled Hugging Face Space URL handling:
+      // const rawSpaceUrl = typeof req.body?.hfSpaceUrl === 'string' ? req.body.hfSpaceUrl.trim() : detail.session.hfSpaceUrl;
+      // const normalizedHfUrl = '';
 
       await updateSession(req.params.id, {
         sourceType: 'upload',
         status: 'transcribing',
+        sttEngine,
+        // hfSpaceUrl: normalizedHfUrl,
         mediaMeta: {
           filename: file.originalname,
           mimeType: file.mimetype,
@@ -371,7 +787,8 @@ async function startServer() {
         file.path,
         file.originalname,
         file.mimetype,
-        req.params.id
+        req.params.id,
+        { sttEngine }
       );
 
       if (aborted) {
@@ -406,8 +823,8 @@ async function startServer() {
   // AI Artifact Generation via OpenRouter (MoM, Timeline, Video Summary, Custom Notes)
   app.post('/api/sessions/:id/generate', async (req, res) => {
     try {
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) return res.status(404).json({ error: 'Session not found' });
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
 
       if (detail.segments.length === 0) {
         return res.status(400).json({
@@ -513,8 +930,8 @@ async function startServer() {
       if (!['mom', 'timeline', 'videoSummary', 'custom'].includes(artType)) {
         return res.status(400).json({ error: 'Invalid artifact type' });
       }
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) return res.status(404).json({ error: 'Session not found' });
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
 
       const saved = await saveArtifact(
         req.params.id,
@@ -531,8 +948,8 @@ async function startServer() {
   // Download filled styled Word (.docx), Excel (.xlsx), or PDF (.pdf), plus always-available ?format=pdf conversion
   app.get('/api/sessions/:id/artifacts/custom/download', async (req, res) => {
     try {
-      const detail = await getSessionDetail(req.params.id);
-      if (!detail) return res.status(404).json({ error: 'Session not found' });
+      const detail = await resolveAuthorizedSession(req, res, req.params.id);
+      if (!detail) return;
 
       const customArtifact = detail.artifacts.custom;
       if (!customArtifact) {
@@ -780,10 +1197,15 @@ async function startServer() {
     }
 
     try {
+      const sttEngine = normalizeSttEngine(req.body?.sttEngine);
+      // Disabled Hugging Face Space routing for Quick Listen:
+      // const rawSpaceUrl = typeof req.body?.hfSpaceUrl === 'string' ? req.body.hfSpaceUrl.trim() : undefined;
+
       const result = await answerHeardAudioQuestion(
         file.path,
         file.originalname || 'quick-listen.webm',
-        file.mimetype || 'audio/webm'
+        file.mimetype || 'audio/webm',
+        { sttEngine }
       );
 
       if (!result.questionText) {
@@ -864,37 +1286,55 @@ async function startServer() {
       socket.join(sessionId);
     });
 
-    socket.on('capture:start', async ({ sessionId }: { sessionId: string }) => {
-      try {
-        const existing = activeLiveSessions.get(socket.id);
-        if (existing) existing.close();
+    socket.on(
+      'capture:start',
+      async ({
+        sessionId,
+        sttEngine: rawSttEngine,
+      }: {
+        sessionId: string;
+        sttEngine?: SttEngineId;
+        // hfSpaceUrl?: string;
+      }) => {
+        try {
+          const existing = activeLiveSessions.get(socket.id);
+          if (existing) existing.close();
 
-        await updateSession(sessionId, { sourceType: 'live', status: 'capturing' });
-        io.to(sessionId).emit('capture:status', { status: 'capturing' });
+          const detail = await getSessionDetail(sessionId);
+          const sttEngine = normalizeSttEngine(rawSttEngine || detail?.session.sttEngine);
 
-        const liveSession = createLiveSttSession(
-          sessionId,
-          async (segment) => {
-            await upsertSegment(segment);
-            io.to(sessionId).emit('transcript:segment', segment);
-          },
-          (errorMessage) => {
-            io.to(sessionId).emit('capture:error', { error: errorMessage });
-          },
-          async (engine) => {
-            await updateSession(sessionId, { transcriptionEngine: engine });
-            io.to(sessionId).emit('capture:engine', { engine });
-          },
-          () => {
-            io.to(sessionId).emit('capture:chunk_done', { sessionId });
-          }
-        );
+          await updateSession(sessionId, {
+            sourceType: 'live',
+            status: 'capturing',
+            sttEngine,
+          });
+          io.to(sessionId).emit('capture:status', { status: 'capturing' });
 
-        activeLiveSessions.set(socket.id, liveSession);
-      } catch (err) {
-        socket.emit('capture:error', { error: (err as Error).message });
+          const liveSession = createLiveSttSession(
+            sessionId,
+            async (segment) => {
+              await upsertSegment(segment);
+              io.to(sessionId).emit('transcript:segment', segment);
+            },
+            (errorMessage) => {
+              io.to(sessionId).emit('capture:error', { error: errorMessage });
+            },
+            async (engine) => {
+              await updateSession(sessionId, { transcriptionEngine: engine });
+              io.to(sessionId).emit('capture:engine', { engine });
+            },
+            () => {
+              io.to(sessionId).emit('capture:chunk_done', { sessionId });
+            },
+            { sttEngine }
+          );
+
+          activeLiveSessions.set(socket.id, liveSession);
+        } catch (err) {
+          socket.emit('capture:error', { error: (err as Error).message });
+        }
       }
-    });
+    );
 
     socket.on(
       'audio:chunk',

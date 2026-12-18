@@ -4,6 +4,14 @@ export type SessionStatus = 'idle' | 'capturing' | 'transcribing' | 'ready' | 'e
 
 export type LlmProvider = 'groq';
 
+export type SttEngineId = 'groq-whisper';
+// Hugging Face ZeroGPU STT engines disabled (kept for reference):
+//   | 'hf-faster-whisper-turbo'
+//   | 'hf-faster-whisper-small'
+//   | 'hf-faster-whisper-base';
+
+// export const DEFAULT_HF_SPACE_URL = 'https://alexy1511-minutly-live-stt.hf.space';
+
 export type ArtifactType = 'mom' | 'timeline' | 'videoSummary' | 'custom';
 
 export interface SelectedOutputs {
@@ -106,6 +114,7 @@ export interface GeneratedArtifactDTO {
 
 export interface SessionDTO {
   id: string;
+  userId?: string;
   title: string;
   sourceType: InputSourceType;
   status: SessionStatus;
@@ -117,6 +126,8 @@ export interface SessionDTO {
   customPreset?: string;
   mediaMeta?: MediaMeta;
   transcriptionEngine?: string;
+  sttEngine?: SttEngineId;
+  // hfSpaceUrl?: string;
   notes?: string;
   createdAt: string;
   updatedAt: string;
@@ -131,11 +142,14 @@ export interface SessionDetailDTO {
 export interface SystemCapabilities {
   groqConfigured: boolean;
   sttModel: string;
+  // defaultHfSpaceUrl?: string;
+  // hfTokenConfigured?: boolean;
   summaryModel: string;
   complexModel: string;
   llmModel: string;
   ffmpegAvailable: boolean;
   mongoConnected: boolean;
+  googleOAuthConfigured?: boolean;
 }
 
 export type TemplateSourceFormat = 'custom' | 'pdf' | 'docx' | 'xlsx' | 'txt';
@@ -152,4 +166,55 @@ export interface CustomTemplateDTO {
   createdAt: string;
   updatedAt: string;
 }
+
+export type AuthProviderType = 'email' | 'google' | 'both';
+
+export interface AuthUserDTO {
+  id: string;
+  email: string;
+  name: string;
+  avatarUrl?: string;
+  authProvider: AuthProviderType;
+  createdAt: string;
+  lastLoginAt: string;
+}
+
+export type GroqModelRole = 'complex' | 'summary' | 'stt';
+
+export interface GroqRateLimitWindow {
+  limitRequests?: number;
+  remainingRequests?: number;
+  resetRequests?: string;
+  limitTokens?: number;
+  remainingTokens?: number;
+  resetTokens?: string;
+  limitAudioSeconds?: number;
+  remainingAudioSeconds?: number;
+  resetAudioSeconds?: string;
+}
+
+export interface GroqModelUsageDTO {
+  role: GroqModelRole;
+  label: string;
+  modelId: string;
+  requestsCount: number;
+  successCount: number;
+  errorCount: number;
+  rateLimitCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  audioSeconds: number;
+  audioBytes: number;
+  lastUsedAt?: string;
+  rateLimit: GroqRateLimitWindow;
+}
+
+export interface GroqUsageSummaryDTO {
+  groqConfigured: boolean;
+  storage: 'mongodb' | 'local';
+  models: GroqModelUsageDTO[];
+  updatedAt: string;
+}
+
 

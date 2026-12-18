@@ -7,10 +7,25 @@ import { TranscriptSegmentModel } from '../models/TranscriptSegment.ts';
 import { GeneratedArtifactModel } from '../models/GeneratedArtifact.ts';
 import { NewsletterModel } from '../models/Newsletter.ts';
 import { CustomTemplateModel } from '../models/CustomTemplate.ts';
+import { UserModel } from '../models/User.ts';
+import { AuthSessionModel } from '../models/AuthSession.ts';
+import { GroqUsageModel } from '../models/GroqUsage.ts';
+import {
+  SESSION_TTL_MS,
+  generateRawSessionToken,
+  hashPassword,
+  hashSessionToken,
+  verifyPassword,
+} from './auth.ts';
 import type {
   ArtifactType,
+  AuthProviderType,
+  AuthUserDTO,
   CustomTemplateDTO,
   GeneratedArtifactDTO,
+  GroqModelRole,
+  GroqModelUsageDTO,
+  GroqRateLimitWindow,
   LlmProvider,
   SessionDetailDTO,
   SessionDTO,
@@ -25,12 +40,28 @@ export interface NewsletterSubscriberDTO {
   subscribedAt: string;
 }
 
+interface StoredUserRecord extends AuthUserDTO {
+  googleSub?: string;
+  passwordHash?: string;
+}
+
+interface StoredAuthSessionRecord {
+  tokenHash: string;
+  userId: string;
+  expiresAt: string;
+  userAgent?: string;
+  createdAt: string;
+}
+
 interface LocalDatabase {
   sessions: SessionDTO[];
   segments: TranscriptSegmentDTO[];
   artifacts: GeneratedArtifactDTO[];
   newsletters: NewsletterSubscriberDTO[];
   customTemplates: CustomTemplateDTO[];
+  users: StoredUserRecord[];
+  authSessions: StoredAuthSessionRecord[];
+  groqUsage: GroqModelUsageDTO[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -51,6 +82,9 @@ function createStarterSeed(): LocalDatabase {
     artifacts: [],
     newsletters: [],
     customTemplates: [],
+    users: [],
+    authSessions: [],
+    groqUsage: [],
   };
 }
 
@@ -70,6 +104,9 @@ function readLocalDb(): LocalDatabase {
       artifacts: parsed.artifacts || [],
       newsletters: parsed.newsletters || [],
       customTemplates: parsed.customTemplates || [],
+      users: parsed.users || [],
+      authSessions: parsed.authSessions || [],
+      groqUsage: parsed.groqUsage || [],
     };
   } catch {
     const seed = createStarterSeed();
@@ -120,6 +157,7 @@ function docToSessionDTO(doc: any): SessionDTO {
   }
   return {
     id: doc.sessionId,
+    userId: doc.userId || undefined,
     title: doc.title,
     sourceType: doc.sourceType,
     status: doc.status,
@@ -136,6 +174,8 @@ function docToSessionDTO(doc: any): SessionDTO {
     customPreset: doc.customPreset || 'executive-brief',
     mediaMeta: doc.mediaMeta,
     transcriptionEngine: doc.transcriptionEngine || '',
+    sttEngine: 'groq-whisper',
+    // hfSpaceUrl: doc.hfSpaceUrl || '',
     notes: doc.notes || '',
     createdAt: new Date(doc.createdAt).toISOString(),
     updatedAt: new Date(doc.updatedAt).toISOString(),
@@ -208,6 +248,7 @@ export async function createSession(
   const now = new Date().toISOString();
   const session: SessionDTO = {
     id: input.id || uuidv4(),
+    userId: input.userId || undefined,
     title: input.title?.trim() || 'Untitled Meeting Session',
     sourceType: input.sourceType || 'live',
     status: input.status || 'idle',
@@ -224,6 +265,8 @@ export async function createSession(
     customPreset: input.customPreset || 'executive-brief',
     mediaMeta: input.mediaMeta,
     transcriptionEngine: input.transcriptionEngine || '',
+    sttEngine: 'groq-whisper',
+    // hfSpaceUrl: input.hfSpaceUrl || '',
     notes: input.notes || '',
     createdAt: now,
     updatedAt: now,
@@ -796,4 +839,465 @@ export async function deleteCustomTemplate(templateId: string): Promise<boolean>
   }
   return false;
 }
+
+// ============================================================================
+// User Accounts & Persistent Auth Sessions (MongoDB + Node Local Store)
+// ============================================================================
+
+function toPublicUserDTO(doc: any): AuthUserDTO {
+  const validProviders: AuthProviderType[] = ['email', 'google', 'both'];
+  const authProvider: AuthProviderType = validProviders.includes(doc.authProvider)
+    ? doc.authProvider
+    : 'email';
+  return {
+    id: String(doc.userId || doc.id),
+    email: String(doc.email || '').toLowerCase(),
+    name: String(doc.name || 'Minutly User'),
+    avatarUrl: doc.avatarUrl ? String(doc.avatarUrl) : undefined,
+    authProvider,
+    createdAt: new Date(doc.createdAt || Date.now()).toISOString(),
+    lastLoginAt: new Date(doc.lastLoginAt || doc.updatedAt || Date.now()).toISOString(),
+  };
+}
+
+export async function registerEmailUser(input: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<AuthUserDTO> {
+  const email = input.email.trim().toLowerCase();
+  const name = input.name.trim().slice(0, 120) || email.split('@')[0];
+  const passwordHash = await hashPassword(input.password);
+  const now = new Date();
+
+  if (mongoConnected) {
+    const existing = await UserModel.findOne({ email }).lean();
+    if (existing) {
+      throw new Error('An account with this email address already exists. Please sign in.');
+    }
+    const userId = uuidv4();
+    const created = await UserModel.create({
+      userId,
+      email,
+      name,
+      authProvider: 'email',
+      passwordHash,
+      lastLoginAt: now,
+    });
+    return toPublicUserDTO(created);
+  }
+
+  const db = readLocalDb();
+  const existing = (db.users || []).find((u) => u.email === email);
+  if (existing) {
+    throw new Error('An account with this email address already exists. Please sign in.');
+  }
+  const userRecord: StoredUserRecord = {
+    id: uuidv4(),
+    email,
+    name,
+    authProvider: 'email',
+    passwordHash,
+    createdAt: now.toISOString(),
+    lastLoginAt: now.toISOString(),
+  };
+  db.users = [userRecord, ...(db.users || [])];
+  writeLocalDb(db);
+  return toPublicUserDTO(userRecord);
+}
+
+export async function authenticateEmailUser(input: {
+  email: string;
+  password: string;
+}): Promise<AuthUserDTO> {
+  const email = input.email.trim().toLowerCase();
+  const now = new Date();
+
+  if (mongoConnected) {
+    const doc: any = await UserModel.findOne({ email }).lean();
+    if (!doc) {
+      throw new Error('Invalid email or password.');
+    }
+    if (!doc.passwordHash) {
+      throw new Error('This account uses Google Sign-In. Please click Continue with Google.');
+    }
+    const ok = await verifyPassword(input.password, String(doc.passwordHash));
+    if (!ok) {
+      throw new Error('Invalid email or password.');
+    }
+    const updated = await UserModel.findOneAndUpdate(
+      { userId: doc.userId },
+      { lastLoginAt: now },
+      { new: true }
+    ).lean();
+    return toPublicUserDTO(updated || doc);
+  }
+
+  const db = readLocalDb();
+  const idx = (db.users || []).findIndex((u) => u.email === email);
+  if (idx === -1) {
+    throw new Error('Invalid email or password.');
+  }
+  const user = db.users[idx];
+  if (!user.passwordHash) {
+    throw new Error('This account uses Google Sign-In. Please click Continue with Google.');
+  }
+  const ok = await verifyPassword(input.password, user.passwordHash);
+  if (!ok) {
+    throw new Error('Invalid email or password.');
+  }
+  db.users[idx] = { ...user, lastLoginAt: now.toISOString() };
+  writeLocalDb(db);
+  return toPublicUserDTO(db.users[idx]);
+}
+
+export async function upsertGoogleUser(profile: {
+  googleSub: string;
+  email: string;
+  name: string;
+  avatarUrl?: string;
+}): Promise<AuthUserDTO> {
+  const email = profile.email.trim().toLowerCase();
+  const name = profile.name.trim().slice(0, 120) || email.split('@')[0];
+  const avatarUrl = profile.avatarUrl?.trim() || '';
+  const now = new Date();
+
+  if (mongoConnected) {
+    const bySub: any = await UserModel.findOne({ googleSub: profile.googleSub }).lean();
+    const existing: any = bySub || (await UserModel.findOne({ email }).lean());
+    if (existing) {
+      const nextProvider: AuthProviderType =
+        existing.passwordHash || existing.authProvider === 'both' ? 'both' : 'google';
+      const updated = await UserModel.findOneAndUpdate(
+        { userId: existing.userId },
+        {
+          googleSub: profile.googleSub,
+          name: existing.name || name,
+          avatarUrl: avatarUrl || existing.avatarUrl || '',
+          authProvider: nextProvider,
+          lastLoginAt: now,
+        },
+        { new: true }
+      ).lean();
+      return toPublicUserDTO(updated || existing);
+    }
+
+    const created = await UserModel.create({
+      userId: uuidv4(),
+      email,
+      name,
+      avatarUrl,
+      googleSub: profile.googleSub,
+      authProvider: 'google',
+      lastLoginAt: now,
+    });
+    return toPublicUserDTO(created);
+  }
+
+  const db = readLocalDb();
+  const users = db.users || [];
+  const idx = users.findIndex(
+    (u) => u.googleSub === profile.googleSub || u.email === email
+  );
+  if (idx !== -1) {
+    const prev = users[idx];
+    const nextProvider: AuthProviderType =
+      prev.passwordHash || prev.authProvider === 'both' ? 'both' : 'google';
+    users[idx] = {
+      ...prev,
+      googleSub: profile.googleSub,
+      name: prev.name || name,
+      avatarUrl: avatarUrl || prev.avatarUrl,
+      authProvider: nextProvider,
+      lastLoginAt: now.toISOString(),
+    };
+    db.users = users;
+    writeLocalDb(db);
+    return toPublicUserDTO(users[idx]);
+  }
+
+  const created: StoredUserRecord = {
+    id: uuidv4(),
+    email,
+    name,
+    avatarUrl: avatarUrl || undefined,
+    googleSub: profile.googleSub,
+    authProvider: 'google',
+    createdAt: now.toISOString(),
+    lastLoginAt: now.toISOString(),
+  };
+  db.users = [created, ...users];
+  writeLocalDb(db);
+  return toPublicUserDTO(created);
+}
+
+export async function createUserAuthSession(
+  userId: string,
+  userAgent = ''
+): Promise<{ rawToken: string; expiresAt: Date }> {
+  const rawToken = generateRawSessionToken();
+  const tokenHash = hashSessionToken(rawToken);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+  if (mongoConnected) {
+    await AuthSessionModel.deleteMany({ expiresAt: { $lte: new Date() } }).catch(() => {});
+    await AuthSessionModel.create({
+      tokenHash,
+      userId,
+      expiresAt,
+      userAgent: userAgent.slice(0, 240),
+    });
+    return { rawToken, expiresAt };
+  }
+
+  const db = readLocalDb();
+  const nowMs = Date.now();
+  db.authSessions = (db.authSessions || [])
+    .filter((s) => new Date(s.expiresAt).getTime() > nowMs)
+    .slice(0, 500);
+  db.authSessions.unshift({
+    tokenHash,
+    userId,
+    expiresAt: expiresAt.toISOString(),
+    userAgent: userAgent.slice(0, 240),
+    createdAt: new Date().toISOString(),
+  });
+  writeLocalDb(db);
+  return { rawToken, expiresAt };
+}
+
+export async function getAuthenticatedUserByToken(
+  rawToken: string | undefined
+): Promise<AuthUserDTO | null> {
+  if (!rawToken || typeof rawToken !== 'string' || rawToken.length < 32) return null;
+  const tokenHash = hashSessionToken(rawToken);
+
+  if (mongoConnected) {
+    const sess: any = await AuthSessionModel.findOne({ tokenHash }).lean();
+    if (!sess) return null;
+    if (new Date(sess.expiresAt).getTime() <= Date.now()) {
+      await AuthSessionModel.deleteOne({ tokenHash }).catch(() => {});
+      return null;
+    }
+    const user: any = await UserModel.findOne({ userId: sess.userId }).lean();
+    return user ? toPublicUserDTO(user) : null;
+  }
+
+  const db = readLocalDb();
+  const sess = (db.authSessions || []).find((s) => s.tokenHash === tokenHash);
+  if (!sess) return null;
+  if (new Date(sess.expiresAt).getTime() <= Date.now()) {
+    db.authSessions = (db.authSessions || []).filter((s) => s.tokenHash !== tokenHash);
+    writeLocalDb(db);
+    return null;
+  }
+  const user = (db.users || []).find((u) => u.id === sess.userId);
+  return user ? toPublicUserDTO(user) : null;
+}
+
+export async function deleteUserAuthSession(rawToken: string | undefined): Promise<void> {
+  if (!rawToken || typeof rawToken !== 'string') return;
+  const tokenHash = hashSessionToken(rawToken);
+
+  if (mongoConnected) {
+    await AuthSessionModel.deleteOne({ tokenHash }).catch(() => {});
+    return;
+  }
+
+  const db = readLocalDb();
+  const prevLen = (db.authSessions || []).length;
+  db.authSessions = (db.authSessions || []).filter((s) => s.tokenHash !== tokenHash);
+  if (db.authSessions.length !== prevLen) {
+    writeLocalDb(db);
+  }
+}
+
+// ============================================================================
+// Groq Model Usage Tracking (Complex, Normal, STT)
+// ============================================================================
+
+const ROLE_LABELS: Record<GroqModelRole, string> = {
+  complex: 'Complex Reasoning Model',
+  summary: 'Normal / Summary Model',
+  stt: 'Speech-to-Text (STT) Model',
+};
+
+function defaultUsageEntry(role: GroqModelRole, modelId: string): GroqModelUsageDTO {
+  return {
+    role,
+    label: ROLE_LABELS[role],
+    modelId,
+    requestsCount: 0,
+    successCount: 0,
+    errorCount: 0,
+    rateLimitCount: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    audioSeconds: 0,
+    audioBytes: 0,
+    rateLimit: {},
+  };
+}
+
+export async function recordGroqModelUsage(input: {
+  role: GroqModelRole;
+  modelId: string;
+  ok: boolean;
+  isRateLimited?: boolean;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  audioSeconds?: number;
+  audioBytes?: number;
+  rateLimit?: GroqRateLimitWindow;
+}): Promise<void> {
+  const now = new Date();
+  const promptTokens = Math.max(0, Number(input.promptTokens || 0));
+  const completionTokens = Math.max(0, Number(input.completionTokens || 0));
+  const totalTokens = Math.max(0, Number(input.totalTokens || promptTokens + completionTokens));
+  const audioSeconds = Math.max(0, Number(input.audioSeconds || 0));
+  const audioBytes = Math.max(0, Number(input.audioBytes || 0));
+
+  const cleanRateLimit: Record<string, unknown> = {};
+  if (input.rateLimit) {
+    for (const [k, v] of Object.entries(input.rateLimit)) {
+      if (v !== undefined && v !== null && !Number.isNaN(v as number)) {
+        cleanRateLimit[`rateLimit.${k}`] = v;
+      }
+    }
+  }
+
+  try {
+    if (mongoConnected) {
+      await GroqUsageModel.findOneAndUpdate(
+        { role: input.role },
+        {
+          $set: {
+            label: ROLE_LABELS[input.role],
+            modelId: input.modelId,
+            lastUsedAt: now,
+            ...cleanRateLimit,
+          },
+          $inc: {
+            requestsCount: 1,
+            successCount: input.ok ? 1 : 0,
+            errorCount: input.ok ? 0 : 1,
+            rateLimitCount: input.isRateLimited ? 1 : 0,
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            audioSeconds,
+            audioBytes,
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+      return;
+    }
+
+    const db = readLocalDb();
+    const list = db.groqUsage || [];
+    const idx = list.findIndex((item) => item.role === input.role);
+    const current =
+      idx !== -1 ? list[idx] : defaultUsageEntry(input.role, input.modelId);
+    const mergedRateLimit: GroqRateLimitWindow = {
+      ...(current.rateLimit || {}),
+    };
+    if (input.rateLimit) {
+      for (const [k, v] of Object.entries(input.rateLimit)) {
+        if (v !== undefined && v !== null) {
+          (mergedRateLimit as any)[k] = v;
+        }
+      }
+    }
+
+    const next: GroqModelUsageDTO = {
+      ...current,
+      label: ROLE_LABELS[input.role],
+      modelId: input.modelId,
+      requestsCount: current.requestsCount + 1,
+      successCount: current.successCount + (input.ok ? 1 : 0),
+      errorCount: current.errorCount + (input.ok ? 0 : 1),
+      rateLimitCount: current.rateLimitCount + (input.isRateLimited ? 1 : 0),
+      promptTokens: current.promptTokens + promptTokens,
+      completionTokens: current.completionTokens + completionTokens,
+      totalTokens: current.totalTokens + totalTokens,
+      audioSeconds: Number((current.audioSeconds + audioSeconds).toFixed(2)),
+      audioBytes: current.audioBytes + audioBytes,
+      lastUsedAt: now.toISOString(),
+      rateLimit: mergedRateLimit,
+    };
+
+    if (idx === -1) list.push(next);
+    else list[idx] = next;
+    db.groqUsage = list;
+    writeLocalDb(db);
+  } catch (err) {
+    console.warn('[Usage] Failed to record Groq usage:', (err as Error).message);
+  }
+}
+
+export async function listGroqModelUsage(activeModels: {
+  complex: string;
+  summary: string;
+  stt: string;
+}): Promise<GroqModelUsageDTO[]> {
+  const roles: GroqModelRole[] = ['complex', 'summary', 'stt'];
+  let storedMap = new Map<GroqModelRole, GroqModelUsageDTO>();
+
+  if (mongoConnected) {
+    const docs: any[] = await GroqUsageModel.find().lean();
+    for (const d of docs) {
+      if (roles.includes(d.role)) {
+        storedMap.set(d.role, {
+          role: d.role,
+          label: d.label || ROLE_LABELS[d.role as GroqModelRole],
+          modelId: activeModels[d.role as GroqModelRole] || d.modelId,
+          requestsCount: Number(d.requestsCount || 0),
+          successCount: Number(d.successCount || 0),
+          errorCount: Number(d.errorCount || 0),
+          rateLimitCount: Number(d.rateLimitCount || 0),
+          promptTokens: Number(d.promptTokens || 0),
+          completionTokens: Number(d.completionTokens || 0),
+          totalTokens: Number(d.totalTokens || 0),
+          audioSeconds: Number(d.audioSeconds || 0),
+          audioBytes: Number(d.audioBytes || 0),
+          lastUsedAt: d.lastUsedAt ? new Date(d.lastUsedAt).toISOString() : undefined,
+          rateLimit: d.rateLimit || {},
+        });
+      }
+    }
+  } else {
+    const db = readLocalDb();
+    for (const item of db.groqUsage || []) {
+      if (roles.includes(item.role)) {
+        storedMap.set(item.role, {
+          ...item,
+          modelId: activeModels[item.role] || item.modelId,
+        });
+      }
+    }
+  }
+
+  return roles.map(
+    (role) => storedMap.get(role) || defaultUsageEntry(role, activeModels[role])
+  );
+}
+
+export async function resetGroqModelUsage(activeModels: {
+  complex: string;
+  summary: string;
+  stt: string;
+}): Promise<GroqModelUsageDTO[]> {
+  if (mongoConnected) {
+    await GroqUsageModel.deleteMany({});
+  } else {
+    const db = readLocalDb();
+    db.groqUsage = [];
+    writeLocalDb(db);
+  }
+  return listGroqModelUsage(activeModels);
+}
+
 

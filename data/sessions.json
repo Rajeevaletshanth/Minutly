@@ -3,5 +3,8 @@
   "segments": [],
   "artifacts": [],
   "newsletters": [],
-  "customTemplates": []
+  "customTemplates": [],
+  "users": [],
+  "authSessions": [],
+  "groqUsage": []
 }

@@ -1,18 +1,129 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
+  // Activity,
+  // Check,
+  // ChevronDown,
+  // ChevronUp,
+  // Copy,
   ExternalLink,
   FileAudio,
   FileText,
   Mic,
   Monitor,
   Plus,
+  // RefreshCw,
   Square,
   Upload,
   X,
 } from 'lucide-react';
 import type { InputSourceType, SessionDTO } from '../types/session';
 import { formatSeconds } from '../utils/exportSession';
+
+/*
+// Disabled: Hugging Face ZeroGPU Gradio deployment snippets (Groq Whisper Large v3 Turbo is always used)
+const HF_REQUIREMENTS_TXT = `torch
+transformers>=5.0.0
+accelerate`;
+
+const HF_APP_PY = `import spaces
+import torch
+import gradio as gr
+from transformers import pipeline
+
+MODEL_MAP = {
+    "turbo": "openai/whisper-large-v3-turbo",
+    "small": "openai/whisper-small",
+    "base": "openai/whisper-base",
+}
+
+_pipes = {
+    "turbo": pipeline(
+        "automatic-speech-recognition",
+        model=MODEL_MAP["turbo"],
+        dtype=torch.float16,
+        device="cuda:0" if torch.cuda.is_available() else "cpu",
+    )
+}
+
+
+def _get_pipe(model_size: str):
+    clean = (model_size or "turbo").strip().lower()
+    if clean not in MODEL_MAP:
+        clean = "turbo"
+    if clean not in _pipes:
+        _pipes[clean] = pipeline(
+            "automatic-speech-recognition",
+            model=MODEL_MAP[clean],
+            dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            device="cuda:0" if torch.cuda.is_available() else "cpu",
+        )
+    return _pipes[clean], clean
+
+
+@spaces.GPU(duration=60)
+def transcribe(audio_file, model_size: str = "turbo", prompt: str = ""):
+    if isinstance(audio_file, dict):
+        audio_file = audio_file.get("path") or audio_file.get("url")
+    if not audio_file:
+        return {"text": "", "segments": [], "model": model_size}
+
+    pipe, clean_size = _get_pipe(model_size)
+    out = pipe(
+        audio_file,
+        chunk_length_s=30,
+        batch_size=16,
+        generate_kwargs={"task": "transcribe"},
+        return_timestamps=True,
+    )
+
+    segments = []
+    for chunk in out.get("chunks") or []:
+        text = (chunk.get("text") or "").strip()
+        if not text:
+            continue
+        ts = chunk.get("timestamp") or (0.0, 0.0)
+        start = float(ts[0]) if ts[0] is not None else 0.0
+        end = float(ts[1]) if len(ts) > 1 and ts[1] is not None else start + 2.0
+        segments.append(
+            {
+                "start": round(start, 2),
+                "end": round(end, 2),
+                "text": text,
+            }
+        )
+
+    full_text = (out.get("text") or "").strip()
+    if not segments and full_text:
+        segments = [{"start": 0.0, "end": 2.0, "text": full_text}]
+
+    return {
+        "text": full_text,
+        "segments": segments,
+        "model": clean_size,
+        "language": None,
+    }
+
+
+with gr.Blocks(title="Minutly Live STT") as demo:
+    gr.Markdown("## Minutly Live STT (Gradio 6 + ZeroGPU Whisper)")
+    with gr.Row():
+        audio_in = gr.Audio(type="filepath", label="Audio Clip")
+        model_in = gr.Dropdown(["turbo", "small", "base"], value="turbo", label="Model Size")
+        prompt_in = gr.Textbox(value="", label="Context Prompt (Optional)")
+    run_btn = gr.Button("Transcribe", variant="primary")
+    json_out = gr.JSON(label="Transcript JSON")
+
+    run_btn.click(
+        fn=transcribe,
+        inputs=[audio_in, model_in, prompt_in],
+        outputs=json_out,
+        api_name="transcribe",
+    )
+
+if __name__ == "__main__":
+    demo.queue().launch(show_error=True)`;
+*/
 
 interface CapturePanelProps {
   session: SessionDTO;
@@ -23,6 +134,13 @@ interface CapturePanelProps {
   captureElapsedSec: number;
   captureMode: 'tab' | 'mic' | null;
   displayCaptureBlocked?: boolean;
+  // Disabled HF / STT selector props:
+  // sttEngine: SttEngineId;
+  // hfSpaceUrl: string;
+  // defaultHfSpaceUrl: string;
+  // hfTokenConfigured?: boolean;
+  // onChangeSttEngine: (engine: SttEngineId) => void;
+  // onChangeHfSpaceUrl: (url: string) => void;
   onUploadMedia: (file: File) => Promise<void>;
   onCancelUpload: () => void;
   isUploading: boolean;
@@ -60,10 +178,22 @@ export const CapturePanel: React.FC<CapturePanelProps> = ({
   const [manualFormat, setManualFormat] = useState<string>('auto');
   const [newParticipant, setNewParticipant] = useState('');
   const [dragOver, setDragOver] = useState(false);
+  // Disabled Hugging Face Space UI state:
+  // const [spaceUrlDraft, setSpaceUrlDraft] = useState('');
+  // const [checkingSpace, setCheckingSpace] = useState(false);
+  // const [spaceHealth, setSpaceHealth] = useState<{ ok: boolean; status: number; message: string } | null>(null);
+  // const [showHfSetupGuide, setShowHfSetupGuide] = useState(false);
+  // const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
   const shouldReduceMotion = useReducedMotion();
 
   const mediaFileInputRef = useRef<HTMLInputElement>(null);
   const transcriptFileInputRef = useRef<HTMLInputElement>(null);
+
+  /*
+  // Disabled Hugging Face Space health & copy helpers
+  const handleCheckHfSpace = async () => { ... };
+  const handleCopySnippet = async (key: string, text: string) => { ... };
+  */
 
   useEffect(() => {
     setActiveTab(session.sourceType || 'live');
@@ -159,6 +289,15 @@ export const CapturePanel: React.FC<CapturePanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/*
+      // Disabled: Voice / STT Model selector & Hugging Face Space setup (always uses Groq whisper-large-v3-turbo)
+      {(activeTab === 'live' || activeTab === 'upload') && (
+        <div className="border border-[#E2E8F0] rounded-2xl px-4 py-3 bg-[#F8FAFC] space-y-2.5">
+          ...
+        </div>
+      )}
+      */}
 
       {/* Live Audio Capture Mode */}
       {activeTab === 'live' && (
