@@ -44,14 +44,15 @@ import {
   formatSeconds,
 } from '../utils/exportSession';
 import { getDirectBackendUrl, parseJsonSafe } from '../lib/api';
-
-const TEMPLATES_STORAGE_KEY = 'minutly_custom_templates_v1';
+import { loadGuestTemplates, saveGuestTemplates } from '../lib/guestStorage';
 
 interface ArtifactStudioProps {
   session: SessionDTO;
   segments: TranscriptSegmentDTO[];
   artifacts: Partial<Record<ArtifactType, GeneratedArtifactDTO>>;
   capabilities: SystemCapabilities | null;
+  isAuthenticated: boolean;
+  authUserId?: string;
   isGenerating: boolean;
   onUpdateOutputsConfig: (patch: {
     selectedOutputs?: SelectedOutputs;
@@ -115,36 +116,13 @@ const ARTIFACT_TABS: {
   { id: 'custom', label: 'Custom Notes', shortLabel: 'Custom', Icon: SlidersHorizontal },
 ];
 
-function readTemplatesFromLocalStorage(): CustomTemplateDTO[] {
-  try {
-    const raw = window.localStorage.getItem(TEMPLATES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item) =>
-        item &&
-        typeof item.id === 'string' &&
-        typeof item.name === 'string'
-    );
-  } catch {
-    return [];
-  }
-}
-
-function writeTemplatesToLocalStorage(templates: CustomTemplateDTO[]): void {
-  try {
-    window.localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(templates));
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
 export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   session,
   segments,
   artifacts,
   capabilities,
+  isAuthenticated,
+  authUserId,
   isGenerating,
   onUpdateOutputsConfig,
   onGenerate,
@@ -162,9 +140,9 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   const [activeTab, setActiveTab] = useState<ArtifactType>('mom');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  // Saved Custom Templates (synced across Presets, localStorage, and Database)
+  // Saved Custom Templates: user account DB when authenticated, browser localStorage when guest
   const [savedTemplates, setSavedTemplates] = useState<CustomTemplateDTO[]>(() =>
-    typeof window !== 'undefined' ? readTemplatesFromLocalStorage() : []
+    !isAuthenticated && typeof window !== 'undefined' ? loadGuestTemplates() : []
   );
   const [templatePanelOpen, setTemplatePanelOpen] = useState(false);
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
@@ -175,6 +153,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   const [tplFileNameDraft, setTplFileNameDraft] = useState<string | undefined>(undefined);
   const [tplMimeTypeDraft, setTplMimeTypeDraft] = useState<string | undefined>(undefined);
   const [stagedTemplateKeyDraft, setStagedTemplateKeyDraft] = useState<string | undefined>(undefined);
+  const [guestBinaryBase64Draft, setGuestBinaryBase64Draft] = useState<string | undefined>(undefined);
   const [isParsingTemplateFile, setIsParsingTemplateFile] = useState(false);
   const [isSavingTemplate, setIsSavingTemplate] = useState(false);
   const [downloadingFormat, setDownloadingFormat] = useState<'original' | 'pdf' | null>(null);
@@ -190,56 +169,43 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
 
   const debounceRef = useRef<number | null>(null);
 
-  // Hydrate & reconcile saved templates from DB + localStorage
+  // Load templates strictly scoped to current auth state (DB for signed-in users, localStorage for guests)
   useEffect(() => {
     let cancelled = false;
     const syncTemplates = async () => {
-      const localList = readTemplatesFromLocalStorage();
+      if (!isAuthenticated) {
+        if (!cancelled) {
+          setSavedTemplates(loadGuestTemplates());
+        }
+        return;
+      }
+
       try {
         const res = await fetch('/api/templates', { credentials: 'include' });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (!cancelled) setSavedTemplates([]);
+          return;
+        }
         const data = await parseJsonSafe<{ templates?: CustomTemplateDTO[] }>(res);
         const dbList: CustomTemplateDTO[] = Array.isArray(data.templates)
           ? data.templates
           : [];
-
-        // Push any local-only templates to DB so localStorage & DB never drift
-        const dbIds = new Set(dbList.map((t) => t.id));
-        const localOnly = localList.filter((t) => !dbIds.has(t.id));
-        const pushed: CustomTemplateDTO[] = [];
-        for (const tpl of localOnly) {
-          try {
-            const pushRes = await fetch('/api/templates', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              credentials: 'include',
-              body: JSON.stringify(tpl),
-            });
-            if (pushRes.ok) {
-              const savedData = await parseJsonSafe<{ template?: CustomTemplateDTO }>(pushRes);
-              if (savedData.template) pushed.push(savedData.template);
-            }
-          } catch {
-            // ignore individual sync retry errors
-          }
-        }
-
-        const merged = [...pushed, ...dbList].sort(
-          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-        );
         if (!cancelled) {
-          setSavedTemplates(merged);
-          writeTemplatesToLocalStorage(merged);
+          setSavedTemplates(
+            [...dbList].sort(
+              (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+            )
+          );
         }
       } catch {
-        // Offline or transient network issue: keep localStorage templates
+        if (!cancelled) setSavedTemplates([]);
       }
     };
     syncTemplates();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isAuthenticated, authUserId]);
 
   useEffect(() => {
     setSelectedOutputs(session.selectedOutputs);
@@ -327,6 +293,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
     setTplFileNameDraft(undefined);
     setTplMimeTypeDraft(undefined);
     setStagedTemplateKeyDraft(undefined);
+    setGuestBinaryBase64Draft(undefined);
     setTemplatePanelOpen(true);
   };
 
@@ -341,6 +308,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
     setTplFileNameDraft(tpl.originalFileName);
     setTplMimeTypeDraft(tpl.originalMimeType);
     setStagedTemplateKeyDraft(undefined);
+    setGuestBinaryBase64Draft(tpl.guestBinaryBase64);
     setTemplatePanelOpen(true);
   };
 
@@ -356,11 +324,33 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       formData.append('templateFile', file);
 
       const directBase = getDirectBackendUrl();
-      const res = await fetch(`${directBase}/api/templates/parse-file`, {
-        method: 'POST',
-        credentials: 'include',
-        body: formData,
-      });
+      let directBearer: string | null = null;
+      if (directBase && isAuthenticated) {
+        try {
+          const tokRes = await fetch('/api/auth/direct-token', { credentials: 'include' });
+          if (tokRes.ok) {
+            const tokData = await parseJsonSafe<{ token?: string | null }>(tokRes);
+            directBearer = tokData.token || null;
+          }
+        } catch {
+          // proceed cleanly without direct bearer
+        }
+      }
+
+      const headers: Record<string, string> = {};
+      if (directBearer) {
+        headers.Authorization = `Bearer ${directBearer}`;
+      }
+
+      const res = await fetch(
+        `${directBase}/api/templates/parse-file${isAuthenticated ? '' : '?guest=1'}`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: formData,
+        }
+      );
       const data = await parseJsonSafe<any>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not parse uploaded template file.');
@@ -374,6 +364,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       setTplFileNameDraft(data.originalFileName || file.name);
       setTplMimeTypeDraft(data.originalMimeType || file.type);
       setStagedTemplateKeyDraft(data.stagedTemplateKey || undefined);
+      setGuestBinaryBase64Draft(data.guestBinaryBase64 || undefined);
       onShowToast?.({
         title: data.hasStyledBinary
           ? 'Styled template ready'
@@ -416,43 +407,60 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       `Synthesize the transcript following the "${cleanName}" template structure accurately.`;
 
     try {
-      const res = await fetch('/api/templates', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({
-          id: editingTemplateId || undefined,
+      let savedTpl: CustomTemplateDTO;
+
+      if (isAuthenticated) {
+        const res = await fetch('/api/templates', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            id: editingTemplateId || undefined,
+            name: cleanName,
+            prompt: fallbackPrompt,
+            templateContent: cleanContent,
+            sourceFormat: tplFormatDraft,
+            originalFileName: tplFileNameDraft,
+            originalMimeType: tplMimeTypeDraft,
+            stagedTemplateKey: stagedTemplateKeyDraft,
+          }),
+        });
+        const data = await parseJsonSafe<{ template?: CustomTemplateDTO; error?: string }>(res);
+        if (!res.ok || !data.template) {
+          throw new Error(data.error || 'Failed to save template to your account.');
+        }
+        savedTpl = data.template;
+        setSavedTemplates([
+          savedTpl,
+          ...savedTemplates.filter((t) => t.id !== savedTpl.id),
+        ]);
+      } else {
+        const existingTpl = editingTemplateId
+          ? savedTemplates.find((t) => t.id === editingTemplateId)
+          : undefined;
+        const binBase64 = guestBinaryBase64Draft ?? existingTpl?.guestBinaryBase64;
+        savedTpl = {
+          id:
+            editingTemplateId ||
+            `tpl-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
           name: cleanName,
           prompt: fallbackPrompt,
           templateContent: cleanContent,
           sourceFormat: tplFormatDraft,
           originalFileName: tplFileNameDraft,
           originalMimeType: tplMimeTypeDraft,
-          stagedTemplateKey: stagedTemplateKeyDraft,
-        }),
-      });
-      const data = await parseJsonSafe<{ template?: CustomTemplateDTO; error?: string }>(res);
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to save template to database.');
+          hasStyledBinary: Boolean(binBase64),
+          guestBinaryBase64: binBase64,
+          createdAt: existingTpl?.createdAt || now,
+          updatedAt: now,
+        };
+        const updatedList = [
+          savedTpl,
+          ...savedTemplates.filter((t) => t.id !== savedTpl.id),
+        ];
+        saveGuestTemplates(updatedList);
+        setSavedTemplates(updatedList);
       }
-
-      const savedTpl: CustomTemplateDTO = data.template || {
-        id: editingTemplateId || `tpl-${crypto.randomUUID()}`,
-        name: cleanName,
-        prompt: fallbackPrompt,
-        templateContent: cleanContent,
-        sourceFormat: tplFormatDraft,
-        originalFileName: tplFileNameDraft,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      const updatedList = [
-        savedTpl,
-        ...savedTemplates.filter((t) => t.id !== savedTpl.id),
-      ];
-      setSavedTemplates(updatedList);
-      writeTemplatesToLocalStorage(updatedList);
 
       // Select it as the active preset immediately
       const nextOutputs = { ...selectedOutputs, custom: true };
@@ -468,9 +476,12 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       setTemplatePanelOpen(false);
       setEditingTemplateId(null);
       setStagedTemplateKeyDraft(undefined);
+      setGuestBinaryBase64Draft(undefined);
       onShowToast?.({
         title: 'Template saved',
-        description: `"${savedTpl.name}" saved to Presets, Local Storage, and Database.`,
+        description: isAuthenticated
+          ? `"${savedTpl.name}" saved to your account database.`
+          : `"${savedTpl.name}" saved to your browser local storage.`,
         variant: 'success',
       });
     } catch (err) {
@@ -490,11 +501,31 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       }
       await onSaveArtifact('custom', customDraft);
 
-      const query = targetFormat === 'pdf' ? '?format=pdf' : '';
-      const res = await fetch(
-        `/api/sessions/${session.id}/artifacts/custom/download${query}`,
-        { credentials: 'include' }
-      );
+      let res: Response;
+      if (isAuthenticated) {
+        const query = targetFormat === 'pdf' ? '?format=pdf' : '';
+        res = await fetch(
+          `/api/sessions/${session.id}/artifacts/custom/download${query}`,
+          { credentials: 'include' }
+        );
+      } else {
+        const tplId = customDraft.templateId || customPreset || session.customPreset || '';
+        const matchingTpl = savedTemplates.find((t) => t.id === tplId);
+        res = await fetch('/api/guest/artifacts/custom/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionTitle: session.title,
+            content: customDraft,
+            templateName: matchingTpl?.name || customDraft.preset,
+            sourceFormat: matchingTpl?.sourceFormat || customDraft.sourceFormat,
+            originalFileName: matchingTpl?.originalFileName || customDraft.originalFileName,
+            guestTemplateBinaryBase64: matchingTpl?.guestBinaryBase64,
+            format: targetFormat === 'pdf' ? 'pdf' : 'original',
+          }),
+        });
+      }
+
       if (!res.ok) {
         const errData = await parseJsonSafe<{ error?: string }>(res).catch(() => ({ error: undefined }));
         throw new Error(errData.error || 'Could not generate styled template download.');
@@ -539,16 +570,21 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
   };
 
   const handleDeleteCustomTemplate = async (tpl: CustomTemplateDTO) => {
-    try {
-      await fetch(`/api/templates/${encodeURIComponent(tpl.id)}`, {
-        method: 'DELETE',
-      });
-    } catch {
-      // ignore network error; still remove locally
+    if (isAuthenticated) {
+      try {
+        await fetch(`/api/templates/${encodeURIComponent(tpl.id)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+        });
+      } catch {
+        // ignore network error; still remove from view
+      }
+      setSavedTemplates((prev) => prev.filter((t) => t.id !== tpl.id));
+    } else {
+      const updatedList = savedTemplates.filter((t) => t.id !== tpl.id);
+      setSavedTemplates(updatedList);
+      saveGuestTemplates(updatedList);
     }
-    const updatedList = savedTemplates.filter((t) => t.id !== tpl.id);
-    setSavedTemplates(updatedList);
-    writeTemplatesToLocalStorage(updatedList);
 
     if (customPreset === tpl.id) {
       const fallback = CUSTOM_PRESETS[0];
@@ -561,7 +597,9 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
     }
     onShowToast?.({
       title: 'Template removed',
-      description: `Removed "${tpl.name}" from Presets, Local Storage, and Database.`,
+      description: isAuthenticated
+        ? `Removed "${tpl.name}" from your account.`
+        : `Removed "${tpl.name}" from browser local storage.`,
       variant: 'info',
     });
   };
@@ -678,7 +716,8 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
           {savedTemplates.length > 0 && (
             <span className="text-[11px] text-[#475569] inline-flex items-center gap-1">
               <BookmarkCheck className="w-3.5 h-3.5 text-[#16A34A]" />
-              {savedTemplates.length} saved {savedTemplates.length === 1 ? 'preset' : 'presets'} (Local & DB)
+              {savedTemplates.length} saved {savedTemplates.length === 1 ? 'preset' : 'presets'}{' '}
+              ({isAuthenticated ? 'Account' : 'Local Storage'})
             </span>
           )}
         </div>
@@ -782,7 +821,9 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <span className="text-[11px] text-[#64748B]">
-                Saves to Presets, Browser Local Storage, and Database
+                {isAuthenticated
+                  ? 'Saves to your personal Account Database'
+                  : 'Saves locally in your browser (sign in to sync across devices)'}
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -798,7 +839,11 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
                   className="px-4 py-1.5 text-xs font-medium bg-[#1D4ED8] text-white rounded-full hover:bg-[#1E40AF] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <BookmarkCheck className="w-3.5 h-3.5" />
-                  {isSavingTemplate ? 'Saving Template...' : 'Save Template to Preset & DB'}
+                  {isSavingTemplate
+                    ? 'Saving Template...'
+                    : isAuthenticated
+                      ? 'Save Template to Account'
+                      : 'Save Template Locally'}
                 </button>
               </div>
             </div>

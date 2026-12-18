@@ -156,6 +156,7 @@ export type TemplateSourceFormat = 'custom' | 'pdf' | 'docx' | 'xlsx' | 'txt';
 
 export interface CustomTemplateDTO {
   id: string;
+  userId?: string;
   name: string;
   prompt: string;
   templateContent: string;
@@ -163,6 +164,7 @@ export interface CustomTemplateDTO {
   originalFileName?: string;
   originalMimeType?: string;
   hasStyledBinary?: boolean;
+  guestBinaryBase64?: string;
   createdAt: string;
   updatedAt: string;
 }

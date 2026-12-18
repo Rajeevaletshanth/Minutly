@@ -208,17 +208,19 @@ async function startServer() {
     res: express.Response,
     sessionId: string
   ) {
+    const authUser = await resolveRequestUser(req);
+    if (!authUser) {
+      res.status(401).json({ error: 'Sign in required to access saved sessions.' });
+      return null;
+    }
     const detail = await getSessionDetail(sessionId);
     if (!detail) {
       res.status(404).json({ error: 'Session not found' });
       return null;
     }
-    if (detail.session.userId) {
-      const authUser = await resolveRequestUser(req);
-      if (!authUser || authUser.id !== detail.session.userId) {
-        res.status(403).json({ error: 'You do not have access to this session.' });
-        return null;
-      }
+    if (!detail.session.userId || detail.session.userId !== authUser.id) {
+      res.status(403).json({ error: 'You do not have access to this session.' });
+      return null;
     }
     return detail;
   }
@@ -589,30 +591,33 @@ async function startServer() {
     }
   });
 
-  // Sessions CRUD
+  // Sessions CRUD (authenticated users only; guests persist in browser localStorage)
   app.get('/api/sessions', async (req, res) => {
     try {
       const authUser = await resolveRequestUser(req);
-      const all = await listSessions();
-      const sessions = authUser
-        ? all.filter((s) => !s.userId || s.userId === authUser.id)
-        : all.filter((s) => !s.userId);
-      res.json({ sessions });
+      if (!authUser) {
+        return res.status(401).json({ error: 'Sign in required to load account sessions.' });
+      }
+      const sessions = await listSessions(authUser.id);
+      return res.json({ sessions });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      return res.status(500).json({ error: (err as Error).message });
     }
   });
 
   app.post('/api/sessions', async (req, res) => {
     try {
       const authUser = await resolveRequestUser(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Sign in required to create account sessions.' });
+      }
       const session = await createSession({
         ...(req.body || {}),
-        userId: authUser?.id || undefined,
+        userId: authUser.id,
       });
-      res.status(201).json({ session });
+      return res.status(201).json({ session });
     } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
+      return res.status(500).json({ error: (err as Error).message });
     }
   });
 
@@ -935,12 +940,13 @@ async function startServer() {
         | undefined;
 
       if (outputs?.custom && customPreset) {
-        const savedTpl = await getCustomTemplate(String(customPreset));
+        const ownerId = detail.session.userId || '';
+        const savedTpl = await getCustomTemplate(String(customPreset), ownerId);
         if (savedTpl) {
           resolvedTemplateContent = resolvedTemplateContent || savedTpl.templateContent;
           resolvedTemplateName = resolvedTemplateName || savedTpl.name;
         }
-        const tplBin = await getCustomTemplateBinary(String(customPreset));
+        const tplBin = await getCustomTemplateBinary(String(customPreset), ownerId);
         if (
           tplBin &&
           (tplBin.template.sourceFormat === 'docx' ||
@@ -1026,7 +1032,8 @@ async function startServer() {
       const wantsPdf = requestedFormat === 'pdf';
 
       const templateId = content.templateId || detail.session.customPreset || '';
-      const tplBin = templateId ? await getCustomTemplateBinary(templateId) : null;
+      const ownerId = detail.session.userId || '';
+      const tplBin = templateId ? await getCustomTemplateBinary(templateId, ownerId) : null;
 
       if (!tplBin) {
         if (wantsPdf) {
@@ -1126,9 +1133,13 @@ async function startServer() {
   });
 
   // Custom Synthesis Templates CRUD & File Upload Parser (PDF, Word, Excel, TXT)
-  app.get('/api/templates', async (_req, res) => {
+  app.get('/api/templates', async (req, res) => {
     try {
-      const templates = await listCustomTemplates();
+      const authUser = await resolveRequestUser(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Sign in required to load saved templates.' });
+      }
+      const templates = await listCustomTemplates(authUser.id);
       return res.json({
         templates,
         storage: isMongoConnected() ? 'mongodb' : 'local',
@@ -1140,6 +1151,11 @@ async function startServer() {
 
   app.post('/api/templates', async (req, res) => {
     try {
+      const authUser = await resolveRequestUser(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Sign in required to save templates to your account.' });
+      }
+
       const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
       const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
       const templateContent =
@@ -1175,6 +1191,7 @@ async function startServer() {
 
       const template = await upsertCustomTemplate({
         id,
+        userId: authUser.id,
         name,
         prompt: prompt || `Follow the "${name}" template structure using the transcript.`,
         templateContent,
@@ -1188,7 +1205,9 @@ async function startServer() {
         storage: isMongoConnected() ? 'mongodb' : 'local',
       });
     } catch (err) {
-      return res.status(500).json({ error: (err as Error).message });
+      const msg = (err as Error).message || 'Failed to save template.';
+      const status = msg.includes('permission') ? 403 : 500;
+      return res.status(status).json({ error: msg });
     }
   });
 
@@ -1206,6 +1225,9 @@ async function startServer() {
         });
       }
 
+      const authUser = await resolveRequestUser(req);
+      const isGuest = !authUser || req.query.guest === '1' || req.query.guest === 'true';
+
       const parsedDoc = await parseTemplateDocumentFile(file.path, file.originalname);
       const structured = await buildTemplateFromExtractedText(
         parsedDoc.extractedText,
@@ -1213,15 +1235,22 @@ async function startServer() {
         parsedDoc.sourceFormat
       );
 
-      // Stage original styled binary (Word/Excel/PDF) so saving persists colors, fonts, & layout
       let stagedTemplateKey: string | undefined;
+      let guestBinaryBase64: string | undefined;
       if (
         parsedDoc.sourceFormat === 'docx' ||
         parsedDoc.sourceFormat === 'xlsx' ||
         parsedDoc.sourceFormat === 'pdf'
       ) {
         const rawBytes = fs.readFileSync(file.path);
-        stagedTemplateKey = stageUploadedTemplateBinary(rawBytes);
+        if (isGuest) {
+          // Guests store styled template binaries inside browser localStorage (cap ~3MB raw)
+          if (rawBytes.length <= 3 * 1024 * 1024) {
+            guestBinaryBase64 = rawBytes.toString('base64');
+          }
+        } else {
+          stagedTemplateKey = stageUploadedTemplateBinary(rawBytes);
+        }
       }
 
       return res.json({
@@ -1233,7 +1262,8 @@ async function startServer() {
         originalFileName: file.originalname,
         originalMimeType: file.mimetype,
         stagedTemplateKey,
-        hasStyledBinary: Boolean(stagedTemplateKey),
+        guestBinaryBase64,
+        hasStyledBinary: Boolean(stagedTemplateKey || guestBinaryBase64),
       });
     } catch (err) {
       return res.status(400).json({ error: (err as Error).message });
@@ -1244,11 +1274,301 @@ async function startServer() {
 
   app.delete('/api/templates/:id', async (req, res) => {
     try {
-      const deleted = await deleteCustomTemplate(req.params.id);
+      const authUser = await resolveRequestUser(req);
+      if (!authUser) {
+        return res.status(401).json({ error: 'Sign in required to delete saved templates.' });
+      }
+      const deleted = await deleteCustomTemplate(req.params.id, authUser.id);
       if (!deleted) {
         return res.status(404).json({ error: 'Template not found.' });
       }
       return res.json({ ok: true });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // ============================================================================
+  // Stateless Guest Processing Endpoints (No DB persistence; client uses localStorage)
+  // ============================================================================
+
+  app.post('/api/guest/manual-transcript', async (req, res) => {
+    try {
+      const { text = '', formatHint, sessionId = 'guest-session' } = req.body || {};
+      const { segments, detectedSpeakers } = parseManualTranscript(
+        String(text),
+        String(sessionId),
+        formatHint
+      );
+
+      if (segments.length === 0) {
+        return res.status(400).json({
+          error: 'No transcript lines could be parsed. Check your text, SRT, VTT, or JSON format.',
+        });
+      }
+
+      return res.json({ segments, detectedSpeakers });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/guest/upload', upload.single('media'), async (req, res) => {
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({ error: 'No media file uploaded.' });
+    }
+
+    let aborted = false;
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        aborted = true;
+        safeUnlink(file.path);
+      }
+    });
+
+    try {
+      const sessionId = String(req.body?.sessionId || `guest-${uuidv4()}`);
+      const sttEngine = normalizeSttEngine(req.body?.sttEngine);
+
+      const { engine, segments } = await transcribeUploadedMediaWithGroq(
+        file.path,
+        file.originalname,
+        file.mimetype,
+        sessionId,
+        { sttEngine }
+      );
+
+      if (aborted) {
+        safeUnlink(file.path);
+        return;
+      }
+
+      safeUnlink(file.path);
+      return res.json({
+        engine,
+        segments,
+        mediaMeta: {
+          filename: file.originalname,
+          mimeType: file.mimetype,
+          sizeBytes: file.size,
+        },
+      });
+    } catch (err) {
+      safeUnlink(file.path);
+      if (aborted) return;
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/guest/generate', async (req, res) => {
+    try {
+      const {
+        session,
+        segments,
+        outputs,
+        customPrompt = '',
+        customPreset = 'executive-brief',
+        customTemplateContent = '',
+        customTemplateName = '',
+        guestTemplateBinaryBase64,
+        guestTemplateSourceFormat,
+        guestTemplateOriginalFileName,
+      } = req.body || {};
+
+      if (!session || typeof session !== 'object' || !session.id) {
+        return res.status(400).json({ error: 'Valid session metadata is required.' });
+      }
+      if (!Array.isArray(segments) || segments.length === 0) {
+        return res.status(400).json({
+          error: 'Add or transcribe audio/text before generating intelligence outputs.',
+        });
+      }
+
+      const activeOutputs = outputs || session.selectedOutputs;
+      const requestedTypes = (['mom', 'timeline', 'videoSummary', 'custom'] as ArtifactType[]).filter(
+        (t) => Boolean(activeOutputs?.[t])
+      );
+      if (requestedTypes.length === 0) {
+        return res.status(400).json({ error: 'Select at least one output artifact to generate.' });
+      }
+
+      let styledTemplatePayload:
+        | {
+            templateId: string;
+            sourceFormat: 'custom' | 'pdf' | 'docx' | 'xlsx' | 'txt';
+            originalFileName?: string;
+            extracted: Awaited<ReturnType<typeof extractStyledTemplateSlots>>;
+          }
+        | undefined;
+
+      if (
+        activeOutputs?.custom &&
+        typeof guestTemplateBinaryBase64 === 'string' &&
+        guestTemplateBinaryBase64.trim() &&
+        (guestTemplateSourceFormat === 'docx' ||
+          guestTemplateSourceFormat === 'xlsx' ||
+          guestTemplateSourceFormat === 'pdf')
+      ) {
+        try {
+          const tplBuffer = Buffer.from(guestTemplateBinaryBase64, 'base64');
+          const extracted = await extractStyledTemplateSlots(
+            tplBuffer,
+            guestTemplateSourceFormat
+          );
+          if (extracted.slots.length > 0 || guestTemplateSourceFormat === 'pdf') {
+            styledTemplatePayload = {
+              templateId: String(customPreset || 'guest-template'),
+              sourceFormat: guestTemplateSourceFormat,
+              originalFileName: guestTemplateOriginalFileName,
+              extracted,
+            };
+          }
+        } catch {
+          // Fall back cleanly to text template synthesis if binary slot scan fails
+        }
+      }
+
+      const now = new Date().toISOString();
+      const results: Record<string, unknown> = {};
+      for (const artType of requestedTypes) {
+        const content = await generateArtifactContent(
+          session,
+          segments,
+          artType,
+          customPrompt,
+          customPreset,
+          typeof customTemplateContent === 'string' ? customTemplateContent : '',
+          typeof customTemplateName === 'string' ? customTemplateName : '',
+          artType === 'custom' ? styledTemplatePayload : undefined
+        );
+        results[artType] = {
+          id: `${session.id}-art-${artType}`,
+          sessionId: session.id,
+          type: artType,
+          providerUsed: 'groq',
+          content,
+          updatedAt: now,
+        };
+      }
+
+      return res.json({ artifacts: results });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/guest/artifacts/custom/download', async (req, res) => {
+    try {
+      const {
+        sessionTitle = 'Custom Notes',
+        content,
+        templateName,
+        sourceFormat,
+        originalFileName,
+        guestTemplateBinaryBase64,
+        format: requestedFormatRaw,
+      } = req.body || {};
+
+      if (!content || typeof content !== 'object') {
+        return res.status(400).json({ error: 'Generated custom notes content is required.' });
+      }
+      const typedContent = content as CustomArtifactContent;
+      const requestedFormat =
+        typeof requestedFormatRaw === 'string' ? requestedFormatRaw.trim().toLowerCase() : '';
+      const wantsPdf = requestedFormat === 'pdf';
+
+      if (
+        typeof guestTemplateBinaryBase64 !== 'string' ||
+        !guestTemplateBinaryBase64.trim()
+      ) {
+        if (wantsPdf) {
+          const slug =
+            String(typedContent.preset || sessionTitle || 'custom-notes')
+              .replace(/[^a-zA-Z0-9._-]+/g, '-')
+              .slice(0, 60) || 'custom-notes';
+          const pdfBuffer = await renderMarkdownToPdfBuffer(
+            typedContent.preset || sessionTitle || 'Custom Notes',
+            typedContent.markdown || ''
+          );
+          res.setHeader('Content-Type', 'application/pdf');
+          res.setHeader('Content-Disposition', `attachment; filename="${slug}-notes.pdf"`);
+          return res.send(pdfBuffer);
+        }
+        return res.status(404).json({
+          error: 'No styled original Word, Excel, or PDF binary is attached to this template.',
+        });
+      }
+
+      const tplBuffer = Buffer.from(guestTemplateBinaryBase64, 'base64');
+      const format = String(sourceFormat || typedContent.sourceFormat || 'docx');
+      const displayTitle = String(templateName || typedContent.preset || sessionTitle || 'Template');
+      const baseSlug =
+        String(originalFileName || typedContent.originalFileName || displayTitle)
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9._-]+/g, '-')
+          .slice(0, 60) || 'template';
+
+      let outBuffer: Buffer;
+      let contentType = 'application/octet-stream';
+      let ext = 'bin';
+
+      if (format === 'docx') {
+        const filledDocx = await fillWordDocxBuffer(
+          tplBuffer,
+          typedContent.filledFields || [],
+          typedContent.tableAppends
+        );
+        if (wantsPdf) {
+          outBuffer = await renderFilledDocxToPdfBuffer(filledDocx, displayTitle);
+          contentType = 'application/pdf';
+          ext = 'pdf';
+        } else {
+          outBuffer = filledDocx;
+          contentType =
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+          ext = 'docx';
+        }
+      } else if (format === 'xlsx') {
+        const filledXlsx = await fillExcelXlsxBuffer(
+          tplBuffer,
+          typedContent.filledFields || []
+        );
+        if (wantsPdf) {
+          outBuffer = await renderFilledXlsxToPdfBuffer(filledXlsx, displayTitle);
+          contentType = 'application/pdf';
+          ext = 'pdf';
+        } else {
+          outBuffer = filledXlsx;
+          contentType =
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+          ext = 'xlsx';
+        }
+      } else if (format === 'pdf') {
+        outBuffer = await fillPdfBuffer(
+          tplBuffer,
+          typedContent.filledFields || [],
+          displayTitle,
+          typedContent.markdown || ''
+        );
+        contentType = 'application/pdf';
+        ext = 'pdf';
+      } else if (wantsPdf) {
+        outBuffer = await renderMarkdownToPdfBuffer(displayTitle, typedContent.markdown || '');
+        contentType = 'application/pdf';
+        ext = 'pdf';
+      } else {
+        outBuffer = Buffer.from(typedContent.markdown || '', 'utf-8');
+        contentType = 'text/plain; charset=utf-8';
+        ext = 'txt';
+      }
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${baseSlug}-filled.${ext}"`
+      );
+      return res.send(outBuffer);
     } catch (err) {
       return res.status(500).json({ error: (err as Error).message });
     }
@@ -1338,7 +1658,10 @@ async function startServer() {
   });
 
   // Socket.io Real-Time Audio Streaming -> Groq Whisper Large STT
-  const activeLiveSessions = new Map<string, LiveSttSession>();
+  const activeLiveSessions = new Map<
+    string,
+    { live: LiveSttSession; sessionId: string; ephemeral: boolean }
+  >();
 
   io.on('connection', (socket) => {
     let joinedSessionId: string | null = null;
@@ -1356,36 +1679,50 @@ async function startServer() {
       async ({
         sessionId,
         sttEngine: rawSttEngine,
+        ephemeral = false,
       }: {
         sessionId: string;
         sttEngine?: SttEngineId;
-        // hfSpaceUrl?: string;
+        ephemeral?: boolean;
       }) => {
         try {
           const existing = activeLiveSessions.get(socket.id);
-          if (existing) existing.close();
+          if (existing) existing.live.close();
 
-          const detail = await getSessionDetail(sessionId);
+          if (joinedSessionId !== sessionId) {
+            if (joinedSessionId) socket.leave(joinedSessionId);
+            joinedSessionId = sessionId;
+            socket.join(sessionId);
+          }
+
+          const detail = ephemeral ? null : await getSessionDetail(sessionId);
+          const isEphemeral = Boolean(ephemeral || !detail);
           const sttEngine = normalizeSttEngine(rawSttEngine || detail?.session.sttEngine);
 
-          await updateSession(sessionId, {
-            sourceType: 'live',
-            status: 'capturing',
-            sttEngine,
-          });
+          if (!isEphemeral) {
+            await updateSession(sessionId, {
+              sourceType: 'live',
+              status: 'capturing',
+              sttEngine,
+            });
+          }
           io.to(sessionId).emit('capture:status', { status: 'capturing' });
 
-          const liveSession = createLiveSttSession(
+          const live = createLiveSttSession(
             sessionId,
             async (segment) => {
-              await upsertSegment(segment);
+              if (!isEphemeral) {
+                await upsertSegment(segment);
+              }
               io.to(sessionId).emit('transcript:segment', segment);
             },
             (errorMessage) => {
               io.to(sessionId).emit('capture:error', { error: errorMessage });
             },
             async (engine) => {
-              await updateSession(sessionId, { transcriptionEngine: engine });
+              if (!isEphemeral) {
+                await updateSession(sessionId, { transcriptionEngine: engine });
+              }
               io.to(sessionId).emit('capture:engine', { engine });
             },
             () => {
@@ -1394,7 +1731,7 @@ async function startServer() {
             { sttEngine }
           );
 
-          activeLiveSessions.set(socket.id, liveSession);
+          activeLiveSessions.set(socket.id, { live, sessionId, ephemeral: isEphemeral });
         } catch (err) {
           socket.emit('capture:error', { error: (err as Error).message });
         }
@@ -1415,9 +1752,9 @@ async function startServer() {
         startOffsetSec?: number;
         overlapSec?: number;
       }) => {
-        const liveSession = activeLiveSessions.get(socket.id);
-        if (!liveSession || !chunk) return;
-        liveSession.sendChunk(Buffer.from(chunk), mimeType || 'audio/wav', {
+        const entry = activeLiveSessions.get(socket.id);
+        if (!entry || !chunk) return;
+        entry.live.sendChunk(Buffer.from(chunk), mimeType || 'audio/wav', {
           startOffsetSec,
           overlapSec,
         });
@@ -1425,22 +1762,24 @@ async function startServer() {
     );
 
     socket.on('capture:stop', async ({ sessionId }: { sessionId: string }) => {
-      const liveSession = activeLiveSessions.get(socket.id);
-      if (liveSession) {
+      const entry = activeLiveSessions.get(socket.id);
+      if (entry) {
         activeLiveSessions.delete(socket.id);
-        await liveSession.close();
+        await entry.live.close();
       }
       if (sessionId) {
-        await updateSession(sessionId, { status: 'ready' });
+        if (entry && !entry.ephemeral) {
+          await updateSession(sessionId, { status: 'ready' });
+        }
         io.to(sessionId).emit('capture:status', { status: 'ready' });
       }
     });
 
     socket.on('disconnect', async () => {
-      const liveSession = activeLiveSessions.get(socket.id);
-      if (liveSession) {
+      const entry = activeLiveSessions.get(socket.id);
+      if (entry) {
         activeLiveSessions.delete(socket.id);
-        await liveSession.close();
+        await entry.live.close();
       }
     });
   });

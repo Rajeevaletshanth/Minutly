@@ -182,15 +182,16 @@ function docToSessionDTO(doc: any): SessionDTO {
   };
 }
 
-export async function listSessions(): Promise<SessionDTO[]> {
+export async function listSessions(userId?: string): Promise<SessionDTO[]> {
+  if (!userId) return [];
   if (mongoConnected) {
-    const docs = await SessionModel.find().sort({ updatedAt: -1 }).lean();
+    const docs = await SessionModel.find({ userId }).sort({ updatedAt: -1 }).lean();
     return docs.map(docToSessionDTO);
   }
   const db = readLocalDb();
-  return [...db.sessions].sort(
-    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-  );
+  return [...db.sessions]
+    .filter((s) => s.userId === userId)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 }
 
 export async function getSessionDetail(sessionId: string): Promise<SessionDetailDTO | null> {
@@ -662,6 +663,7 @@ function docToCustomTemplateDTO(doc: any): CustomTemplateDTO {
   const hasBin = Boolean(doc.hasStyledBinary || doc.originalFileBase64);
   return {
     id: String(doc.templateId),
+    userId: doc.userId ? String(doc.userId) : undefined,
     name: String(doc.name || 'Untitled Template'),
     prompt: String(doc.prompt || ''),
     templateContent: String(doc.templateContent || ''),
@@ -674,42 +676,49 @@ function docToCustomTemplateDTO(doc: any): CustomTemplateDTO {
   };
 }
 
-export async function listCustomTemplates(): Promise<CustomTemplateDTO[]> {
+export async function listCustomTemplates(userId: string): Promise<CustomTemplateDTO[]> {
+  if (!userId) return [];
   if (mongoConnected) {
-    const docs = await CustomTemplateModel.find({}, { originalFileBase64: 0 })
+    const docs = await CustomTemplateModel.find({ userId }, { originalFileBase64: 0 })
       .sort({ updatedAt: -1 })
       .lean();
     return docs.map(docToCustomTemplateDTO);
   }
   const db = readLocalDb();
-  return [...(db.customTemplates || [])].sort(
-    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-  );
+  return [...(db.customTemplates || [])]
+    .filter((t) => t.userId === userId)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 }
 
-export async function getCustomTemplate(templateId: string): Promise<CustomTemplateDTO | null> {
+export async function getCustomTemplate(
+  templateId: string,
+  userId?: string
+): Promise<CustomTemplateDTO | null> {
   const safeId = String(templateId || '').trim();
-  if (!safeId) return null;
+  if (!safeId || !userId) return null;
   if (mongoConnected) {
     const doc = await CustomTemplateModel.findOne(
-      { templateId: safeId },
+      { templateId: safeId, userId },
       { originalFileBase64: 0 }
     ).lean();
     return doc ? docToCustomTemplateDTO(doc) : null;
   }
   const db = readLocalDb();
-  return (db.customTemplates || []).find((t) => t.id === safeId) || null;
+  return (db.customTemplates || []).find((t) => t.id === safeId && t.userId === userId) || null;
 }
 
-export async function getCustomTemplateBinary(templateId: string): Promise<{
+export async function getCustomTemplateBinary(
+  templateId: string,
+  userId?: string
+): Promise<{
   template: CustomTemplateDTO;
   buffer: Buffer;
 } | null> {
   const safeId = String(templateId || '').trim();
-  if (!safeId) return null;
+  if (!safeId || !userId) return null;
 
   if (mongoConnected) {
-    const doc: any = await CustomTemplateModel.findOne({ templateId: safeId }).lean();
+    const doc: any = await CustomTemplateModel.findOne({ templateId: safeId, userId }).lean();
     if (!doc) return null;
     const base64 = typeof doc.originalFileBase64 === 'string' ? doc.originalFileBase64 : '';
     if (!base64) return null;
@@ -720,7 +729,7 @@ export async function getCustomTemplateBinary(templateId: string): Promise<{
   }
 
   const db = readLocalDb();
-  const tpl = (db.customTemplates || []).find((t) => t.id === safeId);
+  const tpl = (db.customTemplates || []).find((t) => t.id === safeId && t.userId === userId);
   if (!tpl) return null;
   const binPath = resolveTemplateBinPath(safeId);
   if (!fs.existsSync(binPath)) return null;
@@ -732,6 +741,7 @@ export async function getCustomTemplateBinary(templateId: string): Promise<{
 
 export async function upsertCustomTemplate(input: {
   id?: string;
+  userId: string;
   name: string;
   prompt: string;
   templateContent: string;
@@ -740,6 +750,9 @@ export async function upsertCustomTemplate(input: {
   originalMimeType?: string;
   binaryBuffer?: Buffer | null;
 }): Promise<CustomTemplateDTO> {
+  if (!input.userId) {
+    throw new Error('Authentication required to save templates to your account.');
+  }
   const now = new Date().toISOString();
   const validFormats: TemplateSourceFormat[] = ['custom', 'pdf', 'docx', 'xlsx', 'txt'];
   const sourceFormat: TemplateSourceFormat = validFormats.includes(input.sourceFormat || 'custom')
@@ -761,8 +774,17 @@ export async function upsertCustomTemplate(input: {
     : undefined;
 
   if (mongoConnected) {
+    const existingAny: any = await CustomTemplateModel.findOne(
+      { templateId },
+      { userId: 1 }
+    ).lean();
+    if (existingAny && existingAny.userId && existingAny.userId !== input.userId) {
+      throw new Error('You do not have permission to modify this template.');
+    }
+
     const updateDoc: Record<string, any> = {
       templateId,
+      userId: input.userId,
       name: cleanName,
       prompt: cleanPrompt,
       templateContent: cleanContent,
@@ -784,6 +806,14 @@ export async function upsertCustomTemplate(input: {
     return docToCustomTemplateDTO(doc);
   }
 
+  const db = readLocalDb();
+  const list = db.customTemplates || [];
+  const idx = list.findIndex((t) => t.id === templateId);
+  const prev = idx !== -1 ? list[idx] : undefined;
+  if (prev && prev.userId && prev.userId !== input.userId) {
+    throw new Error('You do not have permission to modify this template.');
+  }
+
   ensureTemplatesBinDir();
   const binPath = resolveTemplateBinPath(templateId);
   if (input.binaryBuffer && input.binaryBuffer.length > 0) {
@@ -791,12 +821,9 @@ export async function upsertCustomTemplate(input: {
   }
   const hasStyledBinary = fs.existsSync(binPath);
 
-  const db = readLocalDb();
-  const list = db.customTemplates || [];
-  const idx = list.findIndex((t) => t.id === templateId);
-  const prev = idx !== -1 ? list[idx] : undefined;
   const next: CustomTemplateDTO = {
     id: templateId,
+    userId: input.userId,
     name: cleanName,
     prompt: cleanPrompt,
     templateContent: cleanContent,
@@ -817,16 +844,18 @@ export async function upsertCustomTemplate(input: {
   return next;
 }
 
-export async function deleteCustomTemplate(templateId: string): Promise<boolean> {
+export async function deleteCustomTemplate(templateId: string, userId: string): Promise<boolean> {
   const safeId = String(templateId || '').trim();
-  if (!safeId) return false;
+  if (!safeId || !userId) return false;
   if (mongoConnected) {
-    const res = await CustomTemplateModel.deleteOne({ templateId: safeId });
+    const res = await CustomTemplateModel.deleteOne({ templateId: safeId, userId });
     return (res.deletedCount || 0) > 0;
   }
   const db = readLocalDb();
   const prevLen = (db.customTemplates || []).length;
-  db.customTemplates = (db.customTemplates || []).filter((t) => t.id !== safeId);
+  db.customTemplates = (db.customTemplates || []).filter(
+    (t) => !(t.id === safeId && t.userId === userId)
+  );
   if (db.customTemplates.length < prevLen) {
     writeLocalDb(db);
     try {

@@ -26,6 +26,14 @@ import { AuthModal } from './components/AuthModal';
 import { QuickListenDock } from './components/QuickListenDock';
 import { getDirectBackendUrl, getSocketUrl, parseJsonSafe } from './lib/api';
 import {
+  createGuestSession,
+  deleteGuestSession,
+  getGuestSessionDetail,
+  listGuestSessions,
+  loadGuestTemplates,
+  upsertGuestSessionDetail,
+} from './lib/guestStorage';
+import {
   // DEFAULT_HF_SPACE_URL,
   type ArtifactType,
   type AuthUserDTO,
@@ -64,6 +72,7 @@ export default function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [loadingSession, setLoadingSession] = useState(true);
   const [authUser, setAuthUser] = useState<AuthUserDTO | null>(null);
+  const authUserRef = useRef<AuthUserDTO | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('login');
 
@@ -147,39 +156,106 @@ export default function App() {
     }
   }, []);
 
-  const loadAuthUser = useCallback(async () => {
+  const fetchAuthUser = useCallback(async (): Promise<AuthUserDTO | null> => {
     try {
       const res = await fetch('/api/auth/me', { credentials: 'include' });
       if (res.ok) {
         const data = await parseJsonSafe<{ user?: AuthUserDTO | null }>(res);
-        setAuthUser(data.user || null);
+        return data.user || null;
       }
     } catch {
       // ignore transient auth check error
     }
+    return null;
   }, []);
 
-  const loadSessionDetail = useCallback(async (sessionId: string) => {
-    setLoadingSession(true);
-    try {
-      const res = await fetch(`/api/sessions/${sessionId}`, { credentials: 'include' });
-      const data = await parseJsonSafe<SessionDetailDTO & { error?: string }>(res);
-      if (!res.ok) throw new Error(data.error || 'Failed to load session');
-      setActiveDetail(data);
-      setTitleDraft(data.session.title);
-      setNotesDraft(data.session.notes || '');
-      socketRef.current?.emit('session:join', { sessionId });
-    } catch (err) {
-      setErrorBanner((err as Error).message);
-    } finally {
-      setLoadingSession(false);
-    }
+  const commitGuestDetail = useCallback((detail: SessionDetailDTO): SessionDetailDTO => {
+    const saved = upsertGuestSessionDetail(detail);
+    setActiveDetail(saved);
+    setSessions((prev) => {
+      const exists = prev.some((s) => s.id === saved.session.id);
+      const next = exists
+        ? prev.map((s) => (s.id === saved.session.id ? saved.session : s))
+        : [saved.session, ...prev];
+      return [...next].sort(
+        (a, b) =>
+          new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    });
+    return saved;
   }, []);
+
+  const loadSessionDetail = useCallback(
+    async (sessionId: string, explicitUser?: AuthUserDTO | null) => {
+      const effectiveUser =
+        explicitUser !== undefined ? explicitUser : authUserRef.current;
+
+      if (!effectiveUser) {
+        const localDetail = getGuestSessionDetail(sessionId);
+        if (localDetail) {
+          setActiveDetail(localDetail);
+          setTitleDraft(localDetail.session.title);
+          setNotesDraft(localDetail.session.notes || '');
+          socketRef.current?.emit('session:join', { sessionId });
+        } else {
+          setActiveDetail(null);
+        }
+        setLoadingSession(false);
+        return;
+      }
+
+      setLoadingSession(true);
+      try {
+        const res = await fetch(`/api/sessions/${sessionId}`, { credentials: 'include' });
+        const data = await parseJsonSafe<SessionDetailDTO & { error?: string }>(res);
+        if (!res.ok) throw new Error(data.error || 'Failed to load session');
+        setActiveDetail(data);
+        setTitleDraft(data.session.title);
+        setNotesDraft(data.session.notes || '');
+        socketRef.current?.emit('session:join', { sessionId });
+      } catch (err) {
+        setErrorBanner((err as Error).message);
+      } finally {
+        setLoadingSession(false);
+      }
+    },
+    []
+  );
 
   const refreshSessionList = useCallback(
-    async (selectId?: string) => {
+    async (selectId?: string, explicitUser?: AuthUserDTO | null) => {
+      const effectiveUser =
+        explicitUser !== undefined ? explicitUser : authUserRef.current;
+
+      if (!effectiveUser) {
+        const list = listGuestSessions();
+        setSessions(list);
+        if (selectId) {
+          await loadSessionDetail(selectId, null);
+        } else if (list.length > 0) {
+          await loadSessionDetail(list[0].id, null);
+        } else {
+          setActiveDetail(null);
+          setLoadingSession(false);
+        }
+        return;
+      }
+
       try {
         const res = await fetch('/api/sessions', { credentials: 'include' });
+        if (res.status === 401) {
+          authUserRef.current = null;
+          setAuthUser(null);
+          const guestList = listGuestSessions();
+          setSessions(guestList);
+          if (guestList.length > 0) {
+            await loadSessionDetail(guestList[0].id, null);
+          } else {
+            setActiveDetail(null);
+            setLoadingSession(false);
+          }
+          return;
+        }
         const data = await parseJsonSafe<{ sessions?: SessionDTO[]; error?: string }>(res);
         if (!res.ok) {
           throw new Error(data.error || 'Failed to load sessions');
@@ -187,11 +263,16 @@ export default function App() {
         const list: SessionDTO[] = data.sessions || [];
         setSessions(list);
         if (selectId) {
-          await loadSessionDetail(selectId);
-        } else if (list.length > 0 && (!activeDetail || !list.some((s) => s.id === activeDetail.session.id))) {
-          await loadSessionDetail(list[0].id);
+          await loadSessionDetail(selectId, effectiveUser);
+        } else if (
+          list.length > 0 &&
+          (!activeDetail || !list.some((s) => s.id === activeDetail.session.id))
+        ) {
+          await loadSessionDetail(list[0].id, effectiveUser);
         } else if (list.length === 0) {
           setActiveDetail(null);
+          setLoadingSession(false);
+        } else {
           setLoadingSession(false);
         }
       } catch (err) {
@@ -204,9 +285,16 @@ export default function App() {
 
   // Initial load & Socket.io connection
   useEffect(() => {
-    loadCapabilities();
-    loadAuthUser();
-    refreshSessionList();
+    let mounted = true;
+    const bootstrap = async () => {
+      loadCapabilities();
+      const user = await fetchAuthUser();
+      if (!mounted) return;
+      authUserRef.current = user;
+      setAuthUser(user);
+      await refreshSessionList(undefined, user);
+    };
+    bootstrap();
 
     const socket = io(getSocketUrl(), {
       transports: ['polling', 'websocket'],
@@ -222,10 +310,14 @@ export default function App() {
         const nextSegments = [...prev.segments, segment].sort(
           (a, b) => a.orderIndex - b.orderIndex || a.start - b.start
         );
-        return {
+        const nextDetail: SessionDetailDTO = {
           ...prev,
           segments: nextSegments,
         };
+        if (!authUserRef.current) {
+          upsertGuestSessionDetail(nextDetail);
+        }
+        return nextDetail;
       });
     });
 
@@ -267,15 +359,31 @@ export default function App() {
     });
 
     socket.on('capture:engine', ({ engine }: { engine: string }) => {
-      setActiveDetail((prev) =>
-        prev ? { ...prev, session: { ...prev.session, transcriptionEngine: engine } } : prev
-      );
+      setActiveDetail((prev) => {
+        if (!prev) return prev;
+        const nextDetail: SessionDetailDTO = {
+          ...prev,
+          session: { ...prev.session, transcriptionEngine: engine },
+        };
+        if (!authUserRef.current) {
+          upsertGuestSessionDetail(nextDetail);
+        }
+        return nextDetail;
+      });
     });
 
     socket.on('capture:status', ({ status }: { status: SessionDTO['status'] }) => {
-      setActiveDetail((prev) =>
-        prev ? { ...prev, session: { ...prev.session, status } } : prev
-      );
+      setActiveDetail((prev) => {
+        if (!prev) return prev;
+        const nextDetail: SessionDetailDTO = {
+          ...prev,
+          session: { ...prev.session, status },
+        };
+        if (!authUserRef.current) {
+          upsertGuestSessionDetail(nextDetail);
+        }
+        return nextDetail;
+      });
       if (status === 'ready') {
         setPendingLiveChunks(0);
       }
@@ -291,6 +399,7 @@ export default function App() {
     });
 
     return () => {
+      mounted = false;
       socket.disconnect();
     };
   }, []);
@@ -342,19 +451,33 @@ export default function App() {
 
   const handleCreateSession = async (sourceType: InputSourceType = 'live') => {
     setErrorBanner(null);
+    const sourceLabel =
+      sourceType === 'upload'
+        ? 'Media Session'
+        : sourceType === 'manual'
+          ? 'Transcript Session'
+          : 'Live Session';
+    const title = `${sourceLabel} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+    if (!authUserRef.current) {
+      const created = createGuestSession({ title, sourceType, sttEngine });
+      setTopView('workspace');
+      setSessions(listGuestSessions());
+      setActiveDetail(created);
+      setTitleDraft(created.session.title);
+      setNotesDraft('');
+      setLoadingSession(false);
+      socketRef.current?.emit('session:join', { sessionId: created.session.id });
+      return;
+    }
+
     try {
-      const sourceLabel =
-        sourceType === 'upload'
-          ? 'Media Session'
-          : sourceType === 'manual'
-            ? 'Transcript Session'
-            : 'Live Session';
       const res = await fetch('/api/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          title: `${sourceLabel} ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+          title,
           sourceType,
           provider: 'groq',
           sttEngine,
@@ -382,6 +505,18 @@ export default function App() {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    if (!authUserRef.current) {
+      const remaining = deleteGuestSession(sessionId);
+      setSessions(remaining);
+      if (activeDetail?.session.id === sessionId) {
+        setActiveDetail(null);
+        if (remaining.length > 0) {
+          await loadSessionDetail(remaining[0].id, null);
+        }
+      }
+      return;
+    }
+
     try {
       const res = await fetch(`/api/sessions/${sessionId}`, {
         method: 'DELETE',
@@ -521,10 +656,17 @@ export default function App() {
       updateLevel();
 
       socketRef.current?.emit('session:join', { sessionId: activeDetail.session.id });
+      const isGuestCapture = !authUserRef.current;
+      if (isGuestCapture) {
+        commitGuestDetail({
+          ...activeDetail,
+          session: { ...activeDetail.session, sourceType: 'live', status: 'capturing', sttEngine },
+        });
+      }
       socketRef.current?.emit('capture:start', {
         sessionId: activeDetail.session.id,
         sttEngine,
-        // hfSpaceUrl,
+        ephemeral: isGuestCapture,
       });
 
       captureActiveRef.current = true;
@@ -790,10 +932,12 @@ export default function App() {
     setUploadStage('uploading');
     setUploadingFileName(file.name);
 
+    const isAuthenticated = Boolean(authUserRef.current);
+
     try {
       const directBase = getDirectBackendUrl();
       let directBearer: string | null = null;
-      if (directBase && authUser) {
+      if (directBase && isAuthenticated) {
         try {
           const tokRes = await fetch('/api/auth/direct-token', { credentials: 'include' });
           if (tokRes.ok) {
@@ -808,13 +952,17 @@ export default function App() {
       const formData = new FormData();
       formData.append('media', file);
       formData.append('sttEngine', sttEngine);
-      // formData.append('hfSpaceUrl', hfSpaceUrl);
+      formData.append('sessionId', activeDetail.session.id);
 
-      const uploadUrl = `${directBase}/api/sessions/${activeDetail.session.id}/upload`;
+      const uploadUrl = isAuthenticated
+        ? `${directBase}/api/sessions/${activeDetail.session.id}/upload`
+        : `${directBase}/api/guest/upload`;
 
       const data = await new Promise<{
-        session: SessionDTO;
+        session?: SessionDTO;
         segments: TranscriptSegmentDTO[];
+        engine?: string;
+        mediaMeta?: SessionDTO['mediaMeta'];
       } | null>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         uploadXhrRef.current = xhr;
@@ -885,18 +1033,36 @@ export default function App() {
         return;
       }
 
-      setActiveDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              session: data.session,
-              segments: data.segments,
-            }
-          : prev
-      );
-      setSessions((prev) =>
-        prev.map((s) => (s.id === data.session.id ? data.session : s))
-      );
+      if (isAuthenticated && data.session) {
+        setActiveDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                session: data.session!,
+                segments: data.segments,
+              }
+            : prev
+        );
+        setSessions((prev) =>
+          prev.map((s) => (s.id === data.session!.id ? data.session! : s))
+        );
+      } else {
+        commitGuestDetail({
+          ...activeDetail,
+          session: {
+            ...activeDetail.session,
+            sourceType: 'upload',
+            status: 'ready',
+            transcriptionEngine: data.engine || activeDetail.session.transcriptionEngine,
+            mediaMeta: data.mediaMeta || {
+              filename: file.name,
+              mimeType: file.type,
+              sizeBytes: file.size,
+            },
+          },
+          segments: data.segments,
+        });
+      }
     } catch (err) {
       if (!uploadCancelledRef.current) {
         setErrorBanner((err as Error).message);
@@ -915,6 +1081,49 @@ export default function App() {
     setErrorBanner(null);
     setIsParsingManual(true);
     try {
+      if (!authUserRef.current) {
+        const res = await fetch('/api/guest/manual-transcript', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            formatHint,
+            sessionId: activeDetail.session.id,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          segments: TranscriptSegmentDTO[];
+          detectedSpeakers?: Record<string, string>;
+          error?: string;
+        }>(res);
+        if (!res.ok) throw new Error(data.error || 'Failed to parse transcript');
+
+        const mergedSpeakerMap = {
+          ...(data.detectedSpeakers || {}),
+          ...activeDetail.session.speakerMap,
+        };
+        const mergedParticipants = Array.from(
+          new Set(
+            [...activeDetail.session.participants, ...Object.values(mergedSpeakerMap)].filter(
+              Boolean
+            )
+          )
+        );
+        commitGuestDetail({
+          ...activeDetail,
+          session: {
+            ...activeDetail.session,
+            sourceType: 'manual',
+            status: 'ready',
+            speakerMap: mergedSpeakerMap,
+            participants: mergedParticipants,
+            transcriptionEngine: 'manual-transcript-parser',
+          },
+          segments: data.segments,
+        });
+        return;
+      }
+
       const res = await fetch(
         `/api/sessions/${activeDetail.session.id}/manual-transcript`,
         {
@@ -951,6 +1160,18 @@ export default function App() {
 
   const handleUpdateSessionPatch = async (patch: Partial<SessionDTO>) => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      commitGuestDetail({
+        ...activeDetail,
+        session: {
+          ...activeDetail.session,
+          ...patch,
+          id: activeDetail.session.id,
+        },
+      });
+      return;
+    }
+
     const res = await fetch(`/api/sessions/${activeDetail.session.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -979,8 +1200,10 @@ export default function App() {
     user: AuthUserDTO,
     authMode: 'login' | 'register' | 'google'
   ) => {
+    authUserRef.current = user;
     setAuthUser(user);
-    await refreshSessionList();
+    setActiveDetail(null);
+    await refreshSessionList(undefined, user);
     showToast({
       title:
         authMode === 'register'
@@ -996,11 +1219,13 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      authUserRef.current = null;
       setAuthUser(null);
-      await refreshSessionList();
+      setActiveDetail(null);
+      await refreshSessionList(undefined, null);
       showToast({
         title: 'Signed out',
-        description: 'You have been signed out of your Minutly account.',
+        description: 'Switched to browser local storage for guest sessions.',
         variant: 'info',
       });
     } catch (err) {
@@ -1011,6 +1236,27 @@ export default function App() {
   const handleRenameSessionById = async (sessionId: string, title: string) => {
     const clean = title.trim();
     if (!clean) return;
+
+    if (!authUserRef.current) {
+      const target = getGuestSessionDetail(sessionId);
+      if (!target) return;
+      const saved = upsertGuestSessionDetail({
+        ...target,
+        session: { ...target.session, title: clean },
+      });
+      setSessions(listGuestSessions());
+      if (activeDetail?.session.id === sessionId) {
+        setActiveDetail(saved);
+        setTitleDraft(saved.session.title);
+      }
+      showToast({
+        title: 'Session renamed',
+        description: `Updated session title to "${saved.session.title}".`,
+        variant: 'success',
+      });
+      return;
+    }
+
     const res = await fetch(`/api/sessions/${sessionId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1039,13 +1285,34 @@ export default function App() {
     setIsSavingDetails(true);
     try {
       const nextTitle = titleDraft.trim() || activeDetail.session.title;
+      const nextNotes = notesDraft.trim();
+
+      if (!authUserRef.current) {
+        const saved = commitGuestDetail({
+          ...activeDetail,
+          session: {
+            ...activeDetail.session,
+            title: nextTitle,
+            notes: nextNotes,
+          },
+        });
+        setTitleDraft(saved.session.title);
+        setNotesDraft(saved.session.notes || '');
+        showToast({
+          title: 'Session details saved',
+          description: `"${saved.session.title}" saved to your browser local storage.`,
+          variant: 'success',
+        });
+        return;
+      }
+
       const res = await fetch(`/api/sessions/${activeDetail.session.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
           title: nextTitle,
-          notes: notesDraft.trim(),
+          notes: nextNotes,
           participants: activeDetail.session.participants,
           speakerMap: activeDetail.session.speakerMap,
           selectedOutputs: activeDetail.session.selectedOutputs,
@@ -1062,7 +1329,7 @@ export default function App() {
       setNotesDraft(session.notes || '');
       showToast({
         title: 'Session details saved',
-        description: `"${session.title}" and all session metadata are saved to the database.`,
+        description: `"${session.title}" and all session metadata are saved to your account database.`,
         variant: 'success',
       });
     } catch (err) {
@@ -1074,6 +1341,23 @@ export default function App() {
 
   const handleRenameSpeaker = async (speakerId: string, displayName: string) => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      const nextMap = { ...activeDetail.session.speakerMap };
+      if (displayName.trim()) {
+        nextMap[speakerId] = displayName.trim();
+      } else {
+        delete nextMap[speakerId];
+      }
+      const participants = Array.from(
+        new Set([...activeDetail.session.participants, ...Object.values(nextMap)].filter(Boolean))
+      );
+      commitGuestDetail({
+        ...activeDetail,
+        session: { ...activeDetail.session, speakerMap: nextMap, participants },
+      });
+      return;
+    }
+
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/speakers`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1088,6 +1372,19 @@ export default function App() {
 
   const handleClearSpeakerMap = async () => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      commitGuestDetail({
+        ...activeDetail,
+        session: { ...activeDetail.session, speakerMap: {} },
+      });
+      showToast({
+        title: 'Speaker map cleared',
+        description: 'All speaker name mappings for this session have been reset.',
+        variant: 'info',
+      });
+      return;
+    }
+
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/speakers`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -1110,6 +1407,16 @@ export default function App() {
     patch: Partial<TranscriptSegmentDTO>
   ) => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      commitGuestDetail({
+        ...activeDetail,
+        segments: activeDetail.segments.map((s) =>
+          s.id === segmentId ? { ...s, ...patch, id: segmentId, sessionId: activeDetail.session.id } : s
+        ),
+      });
+      return;
+    }
+
     const res = await fetch(
       `/api/sessions/${activeDetail.session.id}/segments/${segmentId}`,
       {
@@ -1134,6 +1441,14 @@ export default function App() {
 
   const handleDeleteSegment = async (segmentId: string) => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      commitGuestDetail({
+        ...activeDetail,
+        segments: activeDetail.segments.filter((s) => s.id !== segmentId),
+      });
+      return;
+    }
+
     const res = await fetch(
       `/api/sessions/${activeDetail.session.id}/segments/${segmentId}`,
       { method: 'DELETE', credentials: 'include' }
@@ -1152,6 +1467,19 @@ export default function App() {
 
   const handleClearSegments = async () => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      commitGuestDetail({
+        ...activeDetail,
+        segments: [],
+      });
+      showToast({
+        title: 'Transcript cleared',
+        description: 'All transcript lines were removed from this session.',
+        variant: 'info',
+      });
+      return;
+    }
+
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/segments`, {
       method: 'DELETE',
       credentials: 'include',
@@ -1177,6 +1505,28 @@ export default function App() {
         ? activeDetail.segments[activeDetail.segments.length - 1].end + 1
         : 0;
     const start = typeof startSec === 'number' ? Math.max(0, startSec) : defaultStart;
+
+    if (!authUserRef.current) {
+      const seg: TranscriptSegmentDTO = {
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `seg-${Date.now()}`,
+        sessionId: activeDetail.session.id,
+        speakerId,
+        start,
+        end: start + 6,
+        text,
+        isFinal: true,
+        orderIndex: activeDetail.segments.length,
+      };
+      commitGuestDetail({
+        ...activeDetail,
+        segments: [...activeDetail.segments, seg],
+      });
+      return;
+    }
+
     const res = await fetch(`/api/sessions/${activeDetail.session.id}/segments`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1209,6 +1559,49 @@ export default function App() {
     setErrorBanner(null);
     setIsGenerating(true);
     try {
+      if (!authUserRef.current) {
+        const guestTpl = outputs.custom
+          ? loadGuestTemplates().find((t) => t.id === customPreset)
+          : undefined;
+
+        const updatedSession: SessionDTO = {
+          ...activeDetail.session,
+          selectedOutputs: outputs,
+          provider: 'groq',
+          customPrompt,
+          customPreset,
+        };
+
+        const res = await fetch('/api/guest/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session: updatedSession,
+            segments: activeDetail.segments,
+            outputs,
+            customPreset,
+            customPrompt,
+            customTemplateContent: customTemplateContent || guestTpl?.templateContent,
+            customTemplateName: customTemplateName || guestTpl?.name,
+            guestTemplateBinaryBase64: guestTpl?.guestBinaryBase64,
+            guestTemplateSourceFormat: guestTpl?.sourceFormat,
+            guestTemplateOriginalFileName: guestTpl?.originalFileName,
+          }),
+        });
+        const data = await parseJsonSafe<{
+          artifacts: Partial<Record<ArtifactType, GeneratedArtifactDTO>>;
+          error?: string;
+        }>(res);
+        if (!res.ok) throw new Error(data.error || 'AI synthesis failed');
+
+        commitGuestDetail({
+          ...activeDetail,
+          session: updatedSession,
+          artifacts: { ...activeDetail.artifacts, ...data.artifacts },
+        });
+        return;
+      }
+
       const res = await fetch(`/api/sessions/${activeDetail.session.id}/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1246,6 +1639,22 @@ export default function App() {
     content: GeneratedArtifactDTO['content']
   ) => {
     if (!activeDetail) return;
+    if (!authUserRef.current) {
+      const artifact: GeneratedArtifactDTO = {
+        id: `${activeDetail.session.id}-art-${type}`,
+        sessionId: activeDetail.session.id,
+        type,
+        providerUsed: 'groq',
+        content,
+        updatedAt: new Date().toISOString(),
+      };
+      commitGuestDetail({
+        ...activeDetail,
+        artifacts: { ...activeDetail.artifacts, [type]: artifact },
+      });
+      return;
+    }
+
     const res = await fetch(
       `/api/sessions/${activeDetail.session.id}/artifacts/${type}`,
       {
@@ -1761,7 +2170,13 @@ export default function App() {
 
                     <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                       <div className="text-xs text-[#475569] hidden sm:flex items-center gap-2">
-                        <span>{capabilities?.mongoConnected ? 'MongoDB' : 'Local Store'}</span>
+                        <span>
+                          {!authUser
+                            ? 'Browser Local Storage'
+                            : capabilities?.mongoConnected
+                              ? 'MongoDB'
+                              : 'Account Store'}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span>Groq STT & GPT-OSS AI</span>
                       </div>
@@ -1856,6 +2271,8 @@ export default function App() {
                       segments={activeDetail.segments}
                       artifacts={activeDetail.artifacts}
                       capabilities={capabilities}
+                      isAuthenticated={Boolean(authUser)}
+                      authUserId={authUser?.id}
                       isGenerating={isGenerating}
                       onUpdateOutputsConfig={(patch) => handleUpdateSessionPatch(patch)}
                       onGenerate={handleGenerate}

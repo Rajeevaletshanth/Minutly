@@ -2,6 +2,7 @@ import mongoose, { Schema, Document } from 'mongoose';
 
 export interface ICustomTemplateDocument extends Document {
   templateId: string;
+  userId?: string;
   name: string;
   prompt: string;
   templateContent: string;
@@ -17,6 +18,7 @@ export interface ICustomTemplateDocument extends Document {
 const CustomTemplateSchema = new Schema<ICustomTemplateDocument>(
   {
     templateId: { type: String, required: true, unique: true, index: true },
+    userId: { type: String, index: true, default: '' },
     name: { type: String, required: true, trim: true, maxlength: 140 },
     prompt: { type: String, default: '', maxlength: 8000 },
     templateContent: { type: String, default: '', maxlength: 40000 },
