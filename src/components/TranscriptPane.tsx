@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import type { SessionDTO, TranscriptSegmentDTO } from '../types/session';
 import { formatSeconds, resolveSpeakerName } from '../utils/exportSession';
+import { parseJsonSafe } from '../lib/api';
 
 interface TranscriptPaneProps {
   session: SessionDTO;
@@ -383,13 +384,18 @@ export const TranscriptPane: React.FC<TranscriptPaneProps> = ({
         const res = await fetch('/api/transcripts/answer-question', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({
             questionText: seg.text,
             contextText: buildSurroundingContext(seg.id),
             sessionTitle: session.title,
           }),
         });
-        const data = await res.json();
+        const data = await parseJsonSafe<{
+          answerMarkdown?: string;
+          engine?: string;
+          error?: string;
+        }>(res);
         if (!res.ok) {
           throw new Error(data.error || 'Could not generate answer.');
         }
@@ -427,12 +433,13 @@ export const TranscriptPane: React.FC<TranscriptPaneProps> = ({
       const res = await fetch('/api/quick-listen/explain', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           questionText: seg.text,
           answerMarkdown: current.answerMarkdown,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ explanationMarkdown?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not expand explanation.');
       }

@@ -30,7 +30,7 @@ function getSessionSecret(): string {
 }
 
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL']?.trim();
+  const raw = process.env['APP_URL']?.trim() || process.env['FRONTEND_URL']?.trim();
   if (!raw || raw === 'MY_APP_URL') {
     return 'http://localhost:3000';
   }
@@ -55,18 +55,68 @@ export function isGoogleOAuthConfigured(): boolean {
   return Boolean(cid && csec);
 }
 
+export function getConfiguredOrigins(): Set<string> {
+  const origins = new Set<string>([
+    getExpectedOrigin(),
+    'https://minutly.avenor.lk',
+    'https://minutly.fly.dev',
+  ]);
+  const extraRaw = [
+    process.env['FRONTEND_URL'],
+    process.env['BACKEND_URL'],
+    process.env['CORS_ORIGINS'],
+  ]
+    .filter(Boolean)
+    .join(',');
+  for (const part of extraRaw.split(',')) {
+    const clean = part.trim().replace(/\/+$/, '');
+    if (!clean) continue;
+    try {
+      origins.add(new URL(clean).origin);
+    } catch {
+      // ignore invalid origin strings
+    }
+  }
+  return origins;
+}
+
+export function isAllowedCorsOrigin(originHeader?: string): boolean {
+  if (!originHeader || typeof originHeader !== 'string') return false;
+  const configured = getConfiguredOrigins();
+  if (configured.has(originHeader)) return true;
+  try {
+    const parsed = new URL(originHeader);
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return true;
+    }
+    if (parsed.hostname.endsWith('.run.app') || parsed.hostname.endsWith('.vercel.app')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function isAllowedRequestOrigin(req: Request): boolean {
   const originHeader = req.headers.origin;
   if (!originHeader || typeof originHeader !== 'string') {
     return false;
   }
-  const expected = getExpectedOrigin();
-  if (originHeader === expected) return true;
+  if (isAllowedCorsOrigin(originHeader)) return true;
 
-  // Allow direct local loopback calls when running locally on port 3000
-  const host = req.get('host');
-  const proto = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() || req.protocol || 'http';
-  if (host && (originHeader === `${proto}://${host}` || originHeader === `http://${host}` || originHeader === `https://${host}`)) {
+  // Allow direct host or reverse-proxy forwarded-host matches
+  const host = req.get('x-forwarded-host') || req.get('host');
+  const proto =
+    (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ||
+    req.protocol ||
+    'http';
+  if (
+    host &&
+    (originHeader === `${proto}://${host}` ||
+      originHeader === `http://${host}` ||
+      originHeader === `https://${host}`)
+  ) {
     return true;
   }
   return false;
@@ -82,6 +132,45 @@ export function hashSessionToken(rawToken: string): string {
 
 export function generateRawSessionToken(): string {
   return crypto.randomBytes(32).toString('hex');
+}
+
+export function createShortLivedDirectToken(userId: string, ttlMs = 15 * 60 * 1000): string {
+  const exp = Date.now() + ttlMs;
+  const payload = Buffer.from(JSON.stringify({ uid: userId, exp }), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payload, 'utf8')
+    .digest('base64url');
+  return `direct.${payload}.${sig}`;
+}
+
+export function verifyShortLivedDirectToken(token: string | undefined): string | null {
+  if (!token || typeof token !== 'string' || !token.startsWith('direct.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payload, sig] = parts;
+  if (!payload || !sig) return null;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSecret())
+      .update(payload, 'utf8')
+      .digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      uid?: string;
+      exp?: number;
+    };
+    if (!decoded.uid || typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
+      return null;
+    }
+    return decoded.uid;
+  } catch {
+    return null;
+  }
 }
 
 export async function hashPassword(password: string): Promise<string> {

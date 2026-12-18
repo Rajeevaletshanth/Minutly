@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AlertCircle, Loader2, Lock, Mail, User, X } from 'lucide-react';
 import type { AuthUserDTO } from '../types/session';
+import { parseJsonSafe } from '../lib/api';
 
 interface AuthModalProps {
   open: boolean;
@@ -54,7 +55,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         setError(null);
         try {
           const res = await fetch('/api/auth/me', { credentials: 'include' });
-          const data = await res.json();
+          const data = await parseJsonSafe<{ user?: AuthUserDTO }>(res);
           if (res.ok && data.user) {
             onAuthenticated(data.user, 'google');
             onClose();
@@ -84,7 +85,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setGoogleConnecting(true);
     try {
       const response = await fetch('/api/auth/google/url', { credentials: 'include' });
-      const data = (await response.json()) as { url?: string; error?: string };
+      const data = await parseJsonSafe<{ url?: string; error?: string }>(response);
       if (!response.ok || !data.url) {
         throw new Error(
           data.error || 'Google Sign-In is currently unavailable. Please sign in with email.'
@@ -112,10 +113,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         try {
           const statusRes = await fetch('/api/auth/status', { credentials: 'include' });
           if (statusRes.ok) {
-            const statusData = (await statusRes.json()) as {
+            const statusData = await parseJsonSafe<{
               authenticated?: boolean;
               user?: AuthUserDTO;
-            };
+            }>(statusRes);
             if (statusData.authenticated && statusData.user) {
               onAuthenticated(statusData.user, 'google');
               onClose();
@@ -146,7 +147,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         credentials: 'include',
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ user?: AuthUserDTO; error?: string }>(res);
       if (!res.ok || !data.user) {
         throw new Error(data.error || 'Authentication failed.');
       }

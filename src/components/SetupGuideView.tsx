@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Download } from 'lucide-react';
 import type { SystemCapabilities } from '../types/session';
+import { parseJsonSafe } from '../lib/api';
 
 interface SchemaBundle {
   sessionSchema: string;
@@ -83,7 +84,7 @@ export const SetupGuideView: React.FC<SetupGuideViewProps> = ({ capabilities }) 
 
   useEffect(() => {
     fetch('/api/schemas')
-      .then((r) => r.json())
+      .then((r) => parseJsonSafe<SchemaBundle>(r))
       .then((data) => setSchemas(data))
       .catch(() => {});
   }, []);

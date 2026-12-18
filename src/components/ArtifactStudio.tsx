@@ -43,6 +43,7 @@ import {
   downloadTextFile,
   formatSeconds,
 } from '../utils/exportSession';
+import { getDirectBackendUrl, parseJsonSafe } from '../lib/api';
 
 const TEMPLATES_STORAGE_KEY = 'minutly_custom_templates_v1';
 
@@ -195,9 +196,9 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
     const syncTemplates = async () => {
       const localList = readTemplatesFromLocalStorage();
       try {
-        const res = await fetch('/api/templates');
+        const res = await fetch('/api/templates', { credentials: 'include' });
         if (!res.ok) return;
-        const data = await res.json();
+        const data = await parseJsonSafe<{ templates?: CustomTemplateDTO[] }>(res);
         const dbList: CustomTemplateDTO[] = Array.isArray(data.templates)
           ? data.templates
           : [];
@@ -211,10 +212,11 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
             const pushRes = await fetch('/api/templates', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
               body: JSON.stringify(tpl),
             });
             if (pushRes.ok) {
-              const savedData = await pushRes.json();
+              const savedData = await parseJsonSafe<{ template?: CustomTemplateDTO }>(pushRes);
               if (savedData.template) pushed.push(savedData.template);
             }
           } catch {
@@ -353,11 +355,13 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       const formData = new FormData();
       formData.append('templateFile', file);
 
-      const res = await fetch('/api/templates/parse-file', {
+      const directBase = getDirectBackendUrl();
+      const res = await fetch(`${directBase}/api/templates/parse-file`, {
         method: 'POST',
+        credentials: 'include',
         body: formData,
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<any>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not parse uploaded template file.');
       }
@@ -415,6 +419,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       const res = await fetch('/api/templates', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           id: editingTemplateId || undefined,
           name: cleanName,
@@ -426,7 +431,7 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
           stagedTemplateKey: stagedTemplateKeyDraft,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ template?: CustomTemplateDTO; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Failed to save template to database.');
       }
@@ -486,9 +491,12 @@ export const ArtifactStudio: React.FC<ArtifactStudioProps> = ({
       await onSaveArtifact('custom', customDraft);
 
       const query = targetFormat === 'pdf' ? '?format=pdf' : '';
-      const res = await fetch(`/api/sessions/${session.id}/artifacts/custom/download${query}`);
+      const res = await fetch(
+        `/api/sessions/${session.id}/artifacts/custom/download${query}`,
+        { credentials: 'include' }
+      );
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
+        const errData = await parseJsonSafe<{ error?: string }>(res).catch(() => ({ error: undefined }));
         throw new Error(errData.error || 'Could not generate styled template download.');
       }
 

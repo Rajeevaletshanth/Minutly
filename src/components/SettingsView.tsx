@@ -18,6 +18,7 @@ import type {
   GroqUsageSummaryDTO,
   SystemCapabilities,
 } from '../types/session';
+import { parseJsonSafe } from '../lib/api';
 
 interface SettingsViewProps {
   user: AuthUserDTO | null;
@@ -87,7 +88,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setError(null);
     try {
       const res = await fetch('/api/settings/usage', { credentials: 'include' });
-      const data = await res.json();
+      const data = await parseJsonSafe<GroqUsageSummaryDTO & { error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not load Groq usage telemetry.');
       }
@@ -111,7 +112,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         method: 'POST',
         credentials: 'include',
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<GroqUsageSummaryDTO & { error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not reset counters.');
       }

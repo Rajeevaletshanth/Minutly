@@ -1,46 +1,22 @@
-# syntax = docker/dockerfile:1
+FROM node:22-bookworm-slim
 
-# Adjust BUN_VERSION as desired
-ARG BUN_VERSION=1.3.14
-FROM oven/bun:${BUN_VERSION}-slim AS base
+# Install ffmpeg and CA certs for audio/video conversion and HTTPS API calls
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
 
-LABEL fly_launch_runtime="Bun"
-
-# Bun app lives here
 WORKDIR /app
 
-# Set production environment
-ENV NODE_ENV="production"
+COPY package.json ./
+RUN npm install --no-audit --no-fund
 
-
-# Throw-away build stage to reduce size of final image
-FROM base AS build
-
-# Install packages needed to build node modules
-RUN apt-get update -qq && \
-    apt-get install --no-install-recommends -y build-essential pkg-config python-is-python3
-
-# Install node modules
-COPY bun.lock package.json ./
-RUN bun install
-
-# Copy application code
 COPY . .
 
-# Build application
-RUN bun run build
+ENV NODE_ENV=production
+ENV PORT=3000
 
-# Remove development dependencies
-RUN rm -rf node_modules && \
-    bun install --ci
+RUN npm run build
 
-
-# Final stage for app image
-FROM base
-
-# Copy built application
-COPY --from=build /app /app
-
-# Start the server by default, this can be overwritten at runtime
 EXPOSE 3000
-CMD [ "bun", "run", "start" ]
+
+CMD ["npx", "tsx", "server.ts"]

@@ -17,6 +17,8 @@ import {
   X,
 } from 'lucide-react';
 
+import { getDirectBackendUrl, parseJsonSafe } from '../lib/api';
+
 // import type { SttEngineId } from '../types/session';
 
 interface QuickAnswerItem {
@@ -289,11 +291,17 @@ export const QuickListenDock: React.FC<QuickListenDockProps> = ({
         formData.append('sttEngine', 'groq-whisper');
         // formData.append('hfSpaceUrl', hfSpaceUrl);
 
-        const res = await fetch('/api/quick-listen/answer', {
+        const directBase = getDirectBackendUrl();
+        const res = await fetch(`${directBase}/api/quick-listen/answer`, {
           method: 'POST',
+          credentials: 'include',
           body: formData,
         });
-        const data = await res.json();
+        const data = await parseJsonSafe<{
+          questionText: string;
+          answerMarkdown: string;
+          error?: string;
+        }>(res);
         if (!res.ok) {
           throw new Error(data.error || 'Could not process that audio clip.');
         }
@@ -492,12 +500,13 @@ export const QuickListenDock: React.FC<QuickListenDockProps> = ({
       const res = await fetch('/api/quick-listen/explain', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           questionText: target.questionText,
           answerMarkdown: target.answerMarkdown,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ explanationMarkdown?: string; error?: string }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not expand explanation.');
       }

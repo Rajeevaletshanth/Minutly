@@ -21,6 +21,7 @@ import {
   getAuthenticatedUserByToken,
   getCustomTemplate,
   getCustomTemplateBinary,
+  getPublicUserById,
   getSessionDetail,
   initDatabase,
   isMongoConnected,
@@ -45,10 +46,13 @@ import {
   SESSION_TTL_MS,
   consumeOAuthState,
   createOAuthState,
+  createShortLivedDirectToken,
   getRedirectUri,
+  isAllowedCorsOrigin,
   isAllowedRequestOrigin,
   isGoogleOAuthConfigured,
   renderOAuthCallbackHtml,
+  verifyShortLivedDirectToken,
 } from './server/services/auth.ts';
 import {
   answerHeardAudioQuestion,
@@ -97,23 +101,64 @@ import type {
   SystemCapabilities,
 } from './src/types/session.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
-  await initDatabase();
+  // Never block port binding indefinitely if remote MongoDB DNS/TLS is slow on cold start
+  await Promise.race([
+    initDatabase().catch((err) => {
+      console.warn('[Startup] Database init warning:', (err as Error).message);
+      return false;
+    }),
+    new Promise((resolve) => setTimeout(resolve, 2500)),
+  ]);
 
   const app = express();
-  // Required behind AI Studio HTTPS proxy so Secure cookies persist cleanly
+  // Required behind Fly.io / Vercel / AI Studio HTTPS proxies so Secure cookies persist cleanly
   app.set('trust proxy', 1);
 
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
-    cors: { origin: '*' },
+    cors: {
+      origin: (origin, callback) => {
+        if (!origin || isAllowedCorsOrigin(origin)) {
+          callback(null, true);
+        } else {
+          callback(null, false);
+        }
+      },
+      credentials: true,
+    },
     maxHttpBufferSize: 25 * 1024 * 1024,
+  });
+
+  // CORS for direct cross-origin uploads & Socket.io polling (e.g. minutly.avenor.lk -> minutly.fly.dev)
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && isAllowedCorsOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    return next();
   });
 
   app.use(express.json({ limit: '15mb' }));
   app.use(cookieParser());
+
+  // Lightweight readiness endpoints for Fly.io HTTP health checks
+  app.get(['/healthz', '/api/health'], (_req, res) => {
+    res.status(200).json({
+      ok: true,
+      service: 'minutly',
+      mongoConnected: isMongoConnected(),
+    });
+  });
 
   const BASE_COOKIE_OPTIONS = {
     httpOnly: true,
@@ -135,6 +180,13 @@ async function startServer() {
       typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
         ? authHeader.slice(7).trim()
         : undefined;
+    if (bearer && bearer.startsWith('direct.')) {
+      const uid = verifyShortLivedDirectToken(bearer);
+      if (uid) {
+        return getPublicUserById(uid);
+      }
+      return null;
+    }
     const cookieToken =
       typeof req.cookies?.[SESSION_COOKIE_NAME] === 'string'
         ? req.cookies[SESSION_COOKIE_NAME]
@@ -234,6 +286,19 @@ async function startServer() {
         googleOAuthConfigured: isGoogleOAuthConfigured(),
         storage: isMongoConnected() ? 'mongodb' : 'local',
       });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Short-lived signed token for direct cross-origin large media uploads (bypasses Vercel 4.5MB limit)
+  app.get('/api/auth/direct-token', async (req, res) => {
+    try {
+      const user = await resolveRequestUser(req);
+      if (!user) {
+        return res.json({ token: null });
+      }
+      return res.json({ token: createShortLivedDirectToken(user.id) });
     } catch (err) {
       return res.status(500).json({ error: (err as Error).message });
     }
@@ -1380,6 +1445,23 @@ async function startServer() {
     });
   });
 
+  // Ensure all /api/* middleware errors (including Multer file size limits) return JSON, never HTML
+  app.use(
+    '/api',
+    (
+      err: Error & { status?: number; code?: string },
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      if (err?.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ error: 'Uploaded file exceeds the maximum allowed size.' });
+      }
+      const status = typeof err?.status === 'number' && err.status >= 400 ? err.status : 500;
+      return res.status(status).json({ error: err?.message || 'Unexpected server error.' });
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1388,14 +1470,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+    const distIndex = path.join(distPath, 'index.html');
+    if (fs.existsSync(distIndex)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(distIndex);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({ ok: true, service: 'minutly-backend' });
+      });
+    }
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Minutly running at http://localhost:${PORT}`);
+    console.log(`Minutly running on 0.0.0.0:${PORT}`);
   });
 }
 

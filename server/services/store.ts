@@ -1095,6 +1095,17 @@ export async function getAuthenticatedUserByToken(
   return user ? toPublicUserDTO(user) : null;
 }
 
+export async function getPublicUserById(userId: string): Promise<AuthUserDTO | null> {
+  if (!userId) return null;
+  if (mongoConnected) {
+    const user: any = await UserModel.findOne({ userId }).lean();
+    return user ? toPublicUserDTO(user) : null;
+  }
+  const db = readLocalDb();
+  const user = (db.users || []).find((u) => u.id === userId);
+  return user ? toPublicUserDTO(user) : null;
+}
+
 export async function deleteUserAuthSession(rawToken: string | undefined): Promise<void> {
   if (!rawToken || typeof rawToken !== 'string') return;
   const tokenHash = hashSessionToken(rawToken);

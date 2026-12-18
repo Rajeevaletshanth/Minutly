@@ -24,6 +24,7 @@ import { SessionsView } from './components/SessionsView';
 import { SettingsView } from './components/SettingsView';
 import { AuthModal } from './components/AuthModal';
 import { QuickListenDock } from './components/QuickListenDock';
+import { getDirectBackendUrl, getSocketUrl, parseJsonSafe } from './lib/api';
 import {
   // DEFAULT_HF_SPACE_URL,
   type ArtifactType,
@@ -138,7 +139,7 @@ export default function App() {
     try {
       const res = await fetch('/api/capabilities', { credentials: 'include' });
       if (res.ok) {
-        const data: SystemCapabilities = await res.json();
+        const data = await parseJsonSafe<SystemCapabilities>(res);
         setCapabilities(data);
       }
     } catch {
@@ -150,7 +151,7 @@ export default function App() {
     try {
       const res = await fetch('/api/auth/me', { credentials: 'include' });
       if (res.ok) {
-        const data = await res.json();
+        const data = await parseJsonSafe<{ user?: AuthUserDTO | null }>(res);
         setAuthUser(data.user || null);
       }
     } catch {
@@ -162,8 +163,8 @@ export default function App() {
     setLoadingSession(true);
     try {
       const res = await fetch(`/api/sessions/${sessionId}`, { credentials: 'include' });
-      if (!res.ok) throw new Error('Failed to load session');
-      const data: SessionDetailDTO = await res.json();
+      const data = await parseJsonSafe<SessionDetailDTO & { error?: string }>(res);
+      if (!res.ok) throw new Error(data.error || 'Failed to load session');
       setActiveDetail(data);
       setTitleDraft(data.session.title);
       setNotesDraft(data.session.notes || '');
@@ -179,7 +180,10 @@ export default function App() {
     async (selectId?: string) => {
       try {
         const res = await fetch('/api/sessions', { credentials: 'include' });
-        const data = await res.json();
+        const data = await parseJsonSafe<{ sessions?: SessionDTO[]; error?: string }>(res);
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load sessions');
+        }
         const list: SessionDTO[] = data.sessions || [];
         setSessions(list);
         if (selectId) {
@@ -204,7 +208,10 @@ export default function App() {
     loadAuthUser();
     refreshSessionList();
 
-    const socket = io({ transports: ['polling', 'websocket'] });
+    const socket = io(getSocketUrl(), {
+      transports: ['polling', 'websocket'],
+      withCredentials: true,
+    });
     socketRef.current = socket;
 
     socket.on('transcript:segment', (segment: TranscriptSegmentDTO) => {
@@ -353,7 +360,7 @@ export default function App() {
           sttEngine,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{ session: SessionDTO; error?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Could not create session');
       setTopView('workspace');
       await refreshSessionList(data.session.id);
@@ -784,10 +791,26 @@ export default function App() {
     setUploadingFileName(file.name);
 
     try {
+      const directBase = getDirectBackendUrl();
+      let directBearer: string | null = null;
+      if (directBase && authUser) {
+        try {
+          const tokRes = await fetch('/api/auth/direct-token', { credentials: 'include' });
+          if (tokRes.ok) {
+            const tokData = await parseJsonSafe<{ token?: string | null }>(tokRes);
+            directBearer = tokData.token || null;
+          }
+        } catch {
+          // proceed cleanly without direct bearer if not required
+        }
+      }
+
       const formData = new FormData();
       formData.append('media', file);
       formData.append('sttEngine', sttEngine);
       // formData.append('hfSpaceUrl', hfSpaceUrl);
+
+      const uploadUrl = `${directBase}/api/sessions/${activeDetail.session.id}/upload`;
 
       const data = await new Promise<{
         session: SessionDTO;
@@ -796,7 +819,10 @@ export default function App() {
         const xhr = new XMLHttpRequest();
         uploadXhrRef.current = xhr;
         xhr.withCredentials = true;
-        xhr.open('POST', `/api/sessions/${activeDetail.session.id}/upload`);
+        xhr.open('POST', uploadUrl);
+        if (directBearer) {
+          xhr.setRequestHeader('Authorization', `Bearer ${directBearer}`);
+        }
 
         xhr.upload.onprogress = (evt) => {
           if (uploadCancelledRef.current) return;
@@ -826,10 +852,15 @@ export default function App() {
             if (xhr.status >= 200 && xhr.status < 300) {
               resolve(parsed);
             } else {
-              reject(new Error(parsed.error || 'Media transcription failed'));
+              reject(new Error(parsed.error || `Media transcription failed (HTTP ${xhr.status})`));
             }
           } catch {
-            reject(new Error('Invalid server response during media upload'));
+            const snippet = (xhr.responseText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            reject(
+              new Error(
+                `Upload failed (HTTP ${xhr.status || 500}): ${snippet || 'Non-JSON response from backend'}`
+              )
+            );
           }
         };
 
@@ -843,7 +874,7 @@ export default function App() {
           if (uploadCancelledRef.current) {
             resolve(null);
           } else {
-            reject(new Error('Network error while uploading media file'));
+            reject(new Error('Network error while uploading media file to the backend.'));
           }
         };
 
@@ -893,7 +924,11 @@ export default function App() {
           body: JSON.stringify({ text, formatHint }),
         }
       );
-      const data = await res.json();
+      const data = await parseJsonSafe<{
+        session: SessionDTO;
+        segments: TranscriptSegmentDTO[];
+        error?: string;
+      }>(res);
       if (!res.ok) throw new Error(data.error || 'Failed to parse transcript');
       setActiveDetail((prev) =>
         prev
@@ -923,7 +958,7 @@ export default function App() {
       body: JSON.stringify(patch),
     });
     if (res.ok) {
-      const { session } = await res.json();
+      const { session } = await parseJsonSafe<{ session: SessionDTO }>(res);
       setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
       setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
     }
@@ -983,7 +1018,7 @@ export default function App() {
       body: JSON.stringify({ title: clean }),
     });
     if (res.ok) {
-      const { session } = await res.json();
+      const { session } = await parseJsonSafe<{ session: SessionDTO }>(res);
       setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
       setActiveDetail((prev) =>
         prev && prev.session.id === session.id ? { ...prev, session } : prev
@@ -1018,8 +1053,9 @@ export default function App() {
           customPrompt: activeDetail.session.customPrompt,
         }),
       });
-      if (!res.ok) throw new Error('Could not save session details');
-      const { session } = await res.json();
+      const payload = await parseJsonSafe<{ session: SessionDTO; error?: string }>(res);
+      if (!res.ok) throw new Error(payload.error || 'Could not save session details');
+      const { session } = payload;
       setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
       setSessions((prev) => prev.map((s) => (s.id === session.id ? session : s)));
       setTitleDraft(session.title);
@@ -1045,7 +1081,7 @@ export default function App() {
       body: JSON.stringify({ speakerId, displayName }),
     });
     if (res.ok) {
-      const { session } = await res.json();
+      const { session } = await parseJsonSafe<{ session: SessionDTO }>(res);
       setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
     }
   };
@@ -1059,7 +1095,7 @@ export default function App() {
       body: JSON.stringify({ clearAll: true }),
     });
     if (res.ok) {
-      const { session } = await res.json();
+      const { session } = await parseJsonSafe<{ session: SessionDTO }>(res);
       setActiveDetail((prev) => (prev ? { ...prev, session } : prev));
       showToast({
         title: 'Speaker map cleared',
@@ -1084,7 +1120,7 @@ export default function App() {
       }
     );
     if (res.ok) {
-      const { segment } = await res.json();
+      const { segment } = await parseJsonSafe<{ segment: TranscriptSegmentDTO }>(res);
       setActiveDetail((prev) =>
         prev
           ? {
@@ -1153,7 +1189,7 @@ export default function App() {
       }),
     });
     if (res.ok) {
-      const { segment } = await res.json();
+      const { segment } = await parseJsonSafe<{ segment: TranscriptSegmentDTO }>(res);
       setActiveDetail((prev) =>
         prev && !prev.segments.some((s) => s.id === segment.id)
           ? { ...prev, segments: [...prev.segments, segment] }
@@ -1185,7 +1221,10 @@ export default function App() {
           customTemplateName,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{
+        artifacts: Partial<Record<ArtifactType, GeneratedArtifactDTO>>;
+        error?: string;
+      }>(res);
       if (!res.ok) throw new Error(data.error || 'AI synthesis failed');
       setActiveDetail((prev) =>
         prev
@@ -1217,7 +1256,7 @@ export default function App() {
       }
     );
     if (res.ok) {
-      const { artifact } = await res.json();
+      const { artifact } = await parseJsonSafe<{ artifact: GeneratedArtifactDTO }>(res);
       setActiveDetail((prev) =>
         prev
           ? {

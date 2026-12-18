@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { InputSourceType } from '../types/session';
 import { WhyMinutlyCarousel } from './WhyMinutlyCarousel';
+import { parseJsonSafe } from '../lib/api';
 import {
   FaqSection,
   LocalDesktopComingSoonSection,
@@ -162,7 +163,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: cleaned }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe<{
+        subscriber?: { email?: string };
+        alreadySubscribed?: boolean;
+        error?: string;
+      }>(res);
       if (!res.ok) {
         throw new Error(data.error || 'Could not save subscription.');
       }
